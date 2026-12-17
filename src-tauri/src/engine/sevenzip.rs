@@ -1,0 +1,458 @@
+//! Backend that drives the bundled 7-Zip command-line engine (`7z.exe` + `7z.dll`
+//! on Windows, `7zz` elsewhere). 7-Zip reads RAR, 7z, ZIP, ISO, CAB and ~40 more
+//! formats and writes 7z, ZIP and TAR.
+
+use super::model::*;
+use std::io::Read;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+static ENGINE_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+
+/// Remembers where the app's resources live so [`engine`] can find the bundled binary.
+pub fn init(resource_dir: Option<PathBuf>) {
+    let _ = ENGINE_PATH.set(locate(resource_dir));
+}
+
+fn locate(resource_dir: Option<PathBuf>) -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("RIDDLERAR_7Z") {
+        let p = PathBuf::from(p);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let names: &[&str] = if cfg!(windows) { &["7z.exe"] } else { &["7zz", "7z"] };
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if let Some(r) = resource_dir {
+        dirs.push(r.join("bin"));
+        dirs.push(r);
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(d) = exe.parent() {
+            dirs.push(d.join("bin"));
+            dirs.push(d.to_path_buf());
+        }
+    }
+    // Development fallback: src-tauri/bin next to the crate.
+    dirs.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bin"));
+    for d in &dirs {
+        for n in names {
+            let p = d.join(n);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    // Last resort: whatever 7-Zip is on PATH.
+    let path_names: &[&str] = if cfg!(windows) { &["7z.exe"] } else { &["7zz", "7z", "7za"] };
+    if let Some(path) = std::env::var_os("PATH") {
+        for d in std::env::split_paths(&path) {
+            for n in path_names {
+                let p = d.join(n);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn engine() -> EngineResult<&'static Path> {
+    ENGINE_PATH
+        .get_or_init(|| locate(None))
+        .as_deref()
+        .ok_or(EngineError::EngineMissing)
+}
+
+fn base_command() -> EngineResult<Command> {
+    let mut c = Command::new(engine()?);
+    c.stdin(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        c.creation_flags(CREATE_NO_WINDOW);
+    }
+    Ok(c)
+}
+
+fn password_arg(password: Option<&str>) -> Option<String> {
+    password.filter(|p| !p.is_empty()).map(|p| format!("-p{p}"))
+}
+
+/// Version line of the engine, such as `7-Zip 26.01`.
+pub fn version() -> EngineResult<String> {
+    let out = base_command()?.output()?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let line = text.lines().find(|l| l.contains("7-Zip")).unwrap_or("7-Zip");
+    Ok(line.split(':').next().unwrap_or(line).trim().to_string())
+}
+
+/// Turns 7-Zip's console output into the error the UI should show.
+fn classify_failure(code: Option<i32>, output: &str) -> EngineError {
+    let lower = output.to_lowercase();
+    if lower.contains("wrong password") {
+        return EngineError::WrongPassword;
+    }
+    // With stdin closed, 7-Zip's password prompt ends in "Break signaled" (exit 255).
+    if lower.contains("enter password")
+        || lower.contains("can not open encrypted archive")
+        || (code == Some(255) && lower.contains("break signaled"))
+    {
+        return EngineError::PasswordRequired;
+    }
+    if lower.contains("cannot open the file as archive") || lower.contains("can not open the file as archive") {
+        return EngineError::Unsupported("This file is not an archive Riddle-RAR can open, or it is damaged.".into());
+    }
+    let detail: Vec<&str> = output
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.starts_with("7-Zip")
+                && !l.starts_with("64-bit")
+                && !l.starts_with("Scanning")
+                && !l.starts_with("Break signaled")
+        })
+        .take(6)
+        .collect();
+    let msg = if detail.is_empty() {
+        format!("7-Zip stopped with exit code {}.", code.unwrap_or(-1))
+    } else {
+        detail.join("\n")
+    };
+    EngineError::Failed(msg)
+}
+
+// ---------------------------------------------------------------- listing
+
+pub fn list(archive: &Path, password: Option<&str>) -> EngineResult<Listing> {
+    let mut c = base_command()?;
+    c.args(["l", "-slt", "-sccUTF-8"]);
+    if let Some(p) = password_arg(password) {
+        c.arg(p);
+    }
+    c.arg("--").arg(archive);
+    let out = c.output()?;
+    let stdout = String::from_utf8_lossy(&out.stdout).to_string();
+    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    if !out.status.success() && out.status.code() != Some(1) {
+        return Err(classify_failure(out.status.code(), &format!("{stdout}\n{stderr}")));
+    }
+    let mut listing = parse_slt(&stdout);
+    listing.path = archive.to_string_lossy().to_string();
+    if listing.physical_size == 0 {
+        listing.physical_size = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
+    }
+    Ok(listing)
+}
+
+fn parse_kv(line: &str) -> Option<(&str, &str)> {
+    let (k, v) = line.split_once(" = ").or_else(|| line.strip_suffix(" =").map(|k| (k, "")))?;
+    Some((k.trim(), v))
+}
+
+/// Parses `7z l -slt` output.
+pub fn parse_slt(text: &str) -> Listing {
+    let mut listing = Listing {
+        path: String::new(),
+        format: String::new(),
+        method: None,
+        solid: false,
+        physical_size: 0,
+        can_modify: false,
+        entries: Vec::new(),
+    };
+    let mut in_entries = false;
+    let mut cur: Vec<(String, String)> = Vec::new();
+
+    let flush = |cur: &mut Vec<(String, String)>, entries: &mut Vec<Entry>| {
+        if cur.is_empty() {
+            return;
+        }
+        let get = |k: &str| cur.iter().find(|(kk, _)| kk == k).map(|(_, v)| v.as_str());
+        if let Some(path) = get("Path") {
+            let attrs = get("Attributes").unwrap_or("");
+            let is_dir = get("Folder") == Some("+") || attrs.starts_with('D');
+            let modified = get("Modified")
+                .filter(|m| !m.is_empty())
+                .map(|m| m.split('.').next().unwrap_or(m).to_string());
+            let path = clean_path(path);
+            if !path.is_empty() {
+                entries.push(Entry {
+                    path,
+                    is_dir,
+                    size: get("Size").and_then(|s| s.parse().ok()).unwrap_or(0),
+                    packed: get("Packed Size").and_then(|s| s.parse().ok()),
+                    modified,
+                    encrypted: get("Encrypted") == Some("+"),
+                    crc: get("CRC").filter(|s| !s.is_empty()).map(String::from),
+                    method: get("Method").filter(|s| !s.is_empty()).map(String::from),
+                });
+            }
+        }
+        cur.clear();
+    };
+
+    for line in text.lines() {
+        if line.starts_with("----------") {
+            in_entries = true;
+            continue;
+        }
+        if !in_entries {
+            if let Some((k, v)) = parse_kv(line) {
+                match k {
+                    "Type" if listing.format.is_empty() => listing.format = v.to_lowercase(),
+                    "Method" if listing.method.is_none() && !v.is_empty() => listing.method = Some(v.to_string()),
+                    "Solid" => listing.solid = v == "+",
+                    "Physical Size" => listing.physical_size = v.parse().unwrap_or(0),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if line.trim().is_empty() {
+            flush(&mut cur, &mut listing.entries);
+        } else if let Some((k, v)) = parse_kv(line) {
+            cur.push((k.to_string(), v.to_string()));
+        }
+    }
+    flush(&mut cur, &mut listing.entries);
+    if listing.solid {
+        // Solid blocks report the whole block's packed size on their first file
+        // only, which reads as nonsense per file, so leave packed sizes out.
+        for e in &mut listing.entries {
+            e.packed = None;
+        }
+    }
+    add_implicit_dirs(&mut listing.entries);
+    listing.can_modify = matches!(listing.format.as_str(), "7z" | "zip" | "tar");
+    listing
+}
+
+// ---------------------------------------------------------------- running jobs
+
+/// A 7-Zip command set up to print progress (`-bsp1`) and errors only. Switches
+/// must come before `--`, so callers add theirs and then the `--` file list.
+fn job_command(verb: &str) -> EngineResult<Command> {
+    let mut c = base_command()?;
+    c.arg(verb).args(["-bsp1", "-bso0", "-bse2", "-sccUTF-8", "-y"]);
+    Ok(c)
+}
+
+/// Runs a [`job_command`], reporting percentages until it exits.
+fn run_with_progress(mut c: Command, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
+    c.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn()?;
+    let mut stdout = child.stdout.take().expect("stdout piped");
+    let mut stderr = child.stderr.take().expect("stderr piped");
+    cancel.attach(child);
+
+    let err_thread = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = stderr.read_to_string(&mut s);
+        s
+    });
+
+    let mut buf = [0u8; 4096];
+    let mut pending = String::new();
+    let mut transcript = String::new();
+    loop {
+        let n = match stdout.read(&mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        let chunk = String::from_utf8_lossy(&buf[..n]);
+        for ch in chunk.chars() {
+            if ch == '\u{8}' || ch == '\r' || ch == '\n' {
+                if let Some(p) = parse_progress(&pending) {
+                    on_progress(p);
+                } else if !pending.trim().is_empty() && !pending.contains(" Scan") && transcript.len() < 8192 {
+                    transcript.push_str(pending.trim());
+                    transcript.push('\n');
+                }
+                pending.clear();
+            } else {
+                pending.push(ch);
+            }
+        }
+    }
+    if let Some(p) = parse_progress(&pending) {
+        on_progress(p);
+    }
+    let status = cancel.wait()?;
+    let err_text = err_thread.join().unwrap_or_default();
+    if cancel.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    match status.code() {
+        Some(0) | Some(1) => Ok(()),
+        code => Err(classify_failure(code, &format!("{err_text}\n{transcript}"))),
+    }
+}
+
+/// Reads a progress token such as `" 42% 17 - docs/file.txt"`.
+pub fn parse_progress(token: &str) -> Option<Progress> {
+    let t = token.trim();
+    let pct_end = t.find('%')?;
+    let percent: f32 = t[..pct_end].trim().parse().ok()?;
+    let rest = t[pct_end + 1..].trim();
+    let current = rest
+        .split_once(" - ")
+        .map(|(_, f)| f.trim().to_string())
+        .or_else(|| rest.strip_prefix("- ").map(|f| f.trim().to_string()))
+        .filter(|f| !f.is_empty());
+    Some(Progress { percent, current })
+}
+
+fn overwrite_switch(o: Overwrite) -> &'static str {
+    match o {
+        Overwrite::Overwrite => "-aoa",
+        Overwrite::Skip => "-aos",
+        Overwrite::Rename => "-aou",
+    }
+}
+
+/// Extracts `items` (all when empty) to `dest`, keeping archive paths.
+pub fn extract(
+    archive: &Path,
+    dest: &Path,
+    items: &[String],
+    password: Option<&str>,
+    overwrite: Overwrite,
+    cancel: &CancelToken,
+    on_progress: ProgressFn,
+) -> EngineResult<()> {
+    let mut c = job_command("x")?;
+    c.arg(format!("-o{}", dest.display())).arg(overwrite_switch(overwrite));
+    if let Some(p) = password_arg(password) {
+        c.arg(p);
+    }
+    c.arg("--").arg(archive);
+    for i in items {
+        c.arg(i);
+    }
+    run_with_progress(c, cancel, on_progress)
+}
+
+pub fn test(archive: &Path, password: Option<&str>, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
+    let mut c = job_command("t")?;
+    if let Some(p) = password_arg(password) {
+        c.arg(p);
+    }
+    c.arg("--").arg(archive);
+    run_with_progress(c, cancel, on_progress)
+}
+
+pub struct CreateArgs<'a> {
+    pub format: CreateFormat,
+    pub level: Level,
+    pub password: Option<&'a str>,
+    pub encrypt_names: bool,
+    /// Split into volumes of this many bytes (7z and zip only).
+    pub volume_size: Option<u64>,
+}
+
+fn level_switches(format: CreateFormat, level: Level) -> Vec<String> {
+    let mx = match level {
+        Level::Store => 0,
+        Level::Fast => 1,
+        Level::Balanced => 5,
+        Level::Smallest => 9,
+    };
+    let mut v = vec!["-mmt=on".to_string()];
+    if format != CreateFormat::Tar {
+        v.push(format!("-mx={mx}"));
+    }
+    v
+}
+
+/// Creates (or adds to) a 7z, zip or tar archive. `sources` are given relative
+/// to `cwd` so their stored paths stay short and predictable.
+pub fn add(
+    dest: &Path,
+    cwd: &Path,
+    sources: &[String],
+    args: &CreateArgs,
+    cancel: &CancelToken,
+    on_progress: ProgressFn,
+) -> EngineResult<()> {
+    let t = match args.format {
+        CreateFormat::SevenZ => "-t7z",
+        CreateFormat::Zip => "-tzip",
+        CreateFormat::Tar => "-ttar",
+        other => return Err(EngineError::Unsupported(format!("7-Zip does not write {}", other.extension()))),
+    };
+    let mut c = job_command("a")?;
+    c.current_dir(cwd).arg(t);
+    c.args(level_switches(args.format, args.level));
+    if let Some(p) = password_arg(args.password) {
+        if args.format == CreateFormat::Tar {
+            return Err(EngineError::Unsupported("TAR archives cannot be password protected. Use 7z or ZIP.".into()));
+        }
+        c.arg(p);
+        if args.format == CreateFormat::SevenZ && args.encrypt_names {
+            c.arg("-mhe=on");
+        }
+        if args.format == CreateFormat::Zip {
+            c.arg("-mem=AES256");
+        }
+    }
+    if let Some(v) = args.volume_size.filter(|v| *v > 0) {
+        c.arg(format!("-v{v}b"));
+    }
+    c.arg("--").arg(dest);
+    for s in sources {
+        c.arg(s);
+    }
+    run_with_progress(c, cancel, on_progress)
+}
+
+pub fn delete(archive: &Path, items: &[String], password: Option<&str>, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
+    let mut c = job_command("d")?;
+    if let Some(p) = password_arg(password) {
+        c.arg(p);
+    }
+    c.arg("--").arg(archive);
+    for i in items {
+        c.arg(i);
+    }
+    run_with_progress(c, cancel, on_progress)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_progress_tokens() {
+        let p = parse_progress(" 42% 17 - docs/file.txt").unwrap();
+        assert_eq!(p.percent, 42.0);
+        assert_eq!(p.current.as_deref(), Some("docs/file.txt"));
+        assert_eq!(parse_progress("  0%").unwrap().percent, 0.0);
+        assert!(parse_progress("Scanning").is_none());
+    }
+
+    #[test]
+    fn parses_slt_listing() {
+        let text = "Listing archive: x.7z\n\n--\nPath = x.7z\nType = 7z\nPhysical Size = 211\nMethod = LZMA2:12\nSolid = +\n\n----------\nPath = docs\nSize = 0\nPacked Size = 0\nModified = 2026-12-17 14:44:48.9108687\nAttributes = D drwxr-xr-x\nCRC = \nEncrypted = -\n\nPath = docs\\a.txt\nSize = 6\nPacked Size = 17\nModified = 2026-12-17 14:44:48\nAttributes = A -rw-r--r--\nCRC = 363A3020\nEncrypted = +\nMethod = LZMA2:12\n\n";
+        let l = parse_slt(text);
+        assert_eq!(l.format, "7z");
+        assert!(l.solid);
+        assert_eq!(l.physical_size, 211);
+        assert_eq!(l.entries.len(), 2);
+        assert!(l.entries[0].is_dir);
+        assert_eq!(l.entries[1].path, "docs/a.txt");
+        assert!(l.entries[1].encrypted);
+        assert_eq!(l.entries[1].modified.as_deref(), Some("2026-12-17 14:44:48"));
+        assert!(l.can_modify);
+    }
+
+    #[test]
+    fn classifies_password_errors() {
+        assert!(matches!(classify_failure(Some(2), "ERROR: x : Cannot open encrypted archive. Wrong password?"), EngineError::WrongPassword));
+        assert!(matches!(classify_failure(Some(255), "Enter password:\nBreak signaled"), EngineError::PasswordRequired));
+    }
+}

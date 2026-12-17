@@ -1,0 +1,113 @@
+/* Built-in Riddle-RAR themes. Each theme only sets colour variables; every
+   component reads these, so a new theme is just one more block like these.
+   Custom themes go in the themes folder shown under Settings. */
+
+:root,
+:root[data-theme="dark"] {
+  --bg: #121418;
+  --bg-elev: #1a1d23;
+  --bg-sunken: #0d0f12;
+  --bg-hover: #22262e;
+  --bg-active: #2a3040;
+  --border: #272b33;
+  --text: #e7e9ee;
+  --text-dim: #8f96a3;
+  --accent: #5b9dff;
+  --accent-text: #0a1220;
+  --danger: #ff6b6b;
+  --ok: #4cd37a;
+  --warn: #f5c044;
+  --k-folder: #f5c044;
+  --k-image: #c58bff;
+  --k-video: #ff7f7f;
+  --k-audio: #4fd1c5;
+  --k-archive: #f0a64b;
+  --k-code: #6cc4ff;
+  --k-doc: #6f9cff;
+  --k-sheet: #4cd37a;
+  --k-exe: #b0b7c3;
+  --k-pdf: #ff6b6b;
+  color-scheme: dark;
+}
+
+:root[data-theme="light"] {
+  --bg: #f6f7f9;
+  --bg-elev: #ffffff;
+  --bg-sunken: #eceef2;
+  --bg-hover: #e8ecf3;
+  --bg-active: #d7e4ff;
+  --border: #dde1e8;
+  --text: #1b1f27;
+  --text-dim: #5f6775;
+  --accent: #2563eb;
+  --accent-text: #ffffff;
+  --danger: #d63a3a;
+  --ok: #1d9a4b;
+  --warn: #b7800a;
+  --k-folder: #d99a07;
+  --k-image: #8b4fd9;
+  --k-video: #d64545;
+  --k-audio: #0f9488;
+  --k-archive: #c46d0c;
+  --k-code: #1c7fc4;
+  --k-doc: #2f5fd6;
+  --k-sheet: #1d9a4b;
+  --k-exe: #6b7280;
+  --k-pdf: #d63a3a;
+  color-scheme: light;
+}
+
+/* Gunmetal and gold, matching the other Riddle Coding tools. */
+:root[data-theme="riddle-gold"] {
+  --bg: #15171b;
+  --bg-elev: #1d2025;
+  --bg-sunken: #101215;
+  --bg-hover: #262a31;
+  --bg-active: #33302a;
+  --border: #2c3038;
+  --text: #ece7dc;
+  --text-dim: #9a968c;
+  --accent: #d4a73c;
+  --accent-text: #1a1406;
+  --danger: #e5675a;
+  --ok: #7cc68a;
+  --warn: #e9c46a;
+  --k-folder: #d4a73c;
+  --k-image: #c9a0dc;
+  --k-video: #e5826f;
+  --k-audio: #8fc9b9;
+  --k-archive: #e0b354;
+  --k-code: #9fb8d0;
+  --k-doc: #b9c4d6;
+  --k-sheet: #9cc79a;
+  --k-exe: #a8a397;
+  --k-pdf: #e5675a;
+  color-scheme: dark;
+}
+
+:root[data-theme="midnight"] {
+  --bg: #0b1020;
+  --bg-elev: #111832;
+  --bg-sunken: #080c18;
+  --bg-hover: #18213f;
+  --bg-active: #22305c;
+  --border: #1c2645;
+  --text: #dde5ff;
+  --text-dim: #8390b8;
+  --accent: #7c8cff;
+  --accent-text: #0b1020;
+  --danger: #ff7a90;
+  --ok: #5ee0a0;
+  --warn: #ffd166;
+  --k-folder: #ffd166;
+  --k-image: #d39bff;
+  --k-video: #ff7a90;
+  --k-audio: #5ee0d0;
+  --k-archive: #ffb36b;
+  --k-code: #7cc8ff;
+  --k-doc: #8fa4ff;
+  --k-sheet: #5ee0a0;
+  --k-exe: #a3adcc;
+  --k-pdf: #ff7a90;
+  color-scheme: dark;
+}

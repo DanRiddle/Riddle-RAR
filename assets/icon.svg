@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#2b2f37"/>
+      <stop offset="1" stop-color="#16181d"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#f3d98b"/>
+      <stop offset="0.5" stop-color="#d4a73c"/>
+      <stop offset="1" stop-color="#a87a1e"/>
+    </linearGradient>
+    <linearGradient id="goldDark" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#b8862a"/>
+      <stop offset="1" stop-color="#8a6416"/>
+    </linearGradient>
+  </defs>
+  <rect x="32" y="32" width="960" height="960" rx="216" fill="url(#bg)"/>
+  <rect x="32" y="32" width="960" height="960" rx="216" fill="none" stroke="#d4a73c" stroke-opacity="0.35" stroke-width="8"/>
+  <!-- stacked archive layers -->
+  <rect x="212" y="640" width="600" height="150" rx="36" fill="url(#goldDark)"/>
+  <rect x="212" y="452" width="600" height="168" rx="36" fill="url(#gold)" opacity="0.92"/>
+  <rect x="212" y="248" width="600" height="184" rx="36" fill="url(#gold)"/>
+  <!-- zipper -->
+  <g fill="#1a1c21">
+    <rect x="482" y="248" width="60" height="542" opacity="0.18"/>
+    <rect x="470" y="270" width="40" height="22" rx="6"/>
+    <rect x="514" y="306" width="40" height="22" rx="6"/>
+    <rect x="470" y="342" width="40" height="22" rx="6"/>
+    <rect x="514" y="378" width="40" height="22" rx="6"/>
+    <rect x="470" y="474" width="40" height="22" rx="6"/>
+    <rect x="514" y="510" width="40" height="22" rx="6"/>
+    <rect x="470" y="546" width="40" height="22" rx="6"/>
+    <rect x="514" y="582" width="40" height="22" rx="6"/>
+    <rect x="470" y="662" width="40" height="22" rx="6"/>
+    <rect x="514" y="698" width="40" height="22" rx="6"/>
+    <rect x="470" y="734" width="40" height="22" rx="6"/>
+  </g>
+  <!-- R badge -->
+  <circle cx="704" cy="704" r="168" fill="#16181d" stroke="url(#gold)" stroke-width="20"/>
+  <path d="M640 600 h86 a62 62 0 0 1 0 124 h-30 l78 92 h-56 l-72 -88 v88 h-46 z M686 642 v40 h38 a20 20 0 0 0 0 -40 z" fill="url(#gold)"/>
+</svg>

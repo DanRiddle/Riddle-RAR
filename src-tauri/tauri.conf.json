@@ -1,0 +1,63 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Riddle-RAR",
+  "version": "1.0.0",
+  "identifier": "com.riddlecoding.riddlerar",
+  "build": {
+    "beforeDevCommand": "npm run dev",
+    "devUrl": "http://localhost:1420",
+    "beforeBuildCommand": "npm run build",
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "windows": [
+      {
+        "label": "main",
+        "title": "Riddle-RAR",
+        "width": 1180,
+        "height": 740,
+        "minWidth": 760,
+        "minHeight": 480,
+        "center": true,
+        "dragDropEnabled": true,
+        "backgroundColor": "#121418"
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self'; img-src 'self' data: asset:; style-src 'self' 'unsafe-inline'; script-src 'self'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["nsis", "msi"],
+    "publisher": "Riddle Coding",
+    "homepage": "https://riddlecoding.com",
+    "copyright": "Copyright (c) 2026 Dan Riddle (Riddle Coding). MIT License.",
+    "category": "Utility",
+    "shortDescription": "Free, open-source archive manager",
+    "longDescription": "Riddle-RAR opens RAR, 7z, ZIP, TAR, ISO and 40+ other formats, and creates 7z, ZIP and TAR archives, with a modern themed interface.",
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.ico",
+      "icons/icon.png"
+    ],
+    "resources": {
+      "bin/*": "bin/"
+    },
+    "fileAssociations": [
+      { "ext": ["rar"], "name": "RAR archive", "description": "RAR archive", "role": "Viewer" },
+      { "ext": ["7z"], "name": "7z archive", "description": "7z archive", "role": "Editor" },
+      { "ext": ["zip"], "name": "ZIP archive", "description": "ZIP archive", "role": "Editor" },
+      { "ext": ["tar", "tgz", "txz", "tzst", "gz", "xz", "bz2", "zst"], "name": "TAR archive", "description": "TAR archive", "role": "Viewer" },
+      { "ext": ["iso", "cab", "wim", "arj", "lzh"], "name": "Disk image or archive", "description": "Archive", "role": "Viewer" }
+    ],
+    "windows": {
+      "nsis": {
+        "installMode": "currentUser",
+        "installerIcon": "icons/icon.ico"
+      }
+    }
+  }
+}
