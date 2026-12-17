@@ -89,7 +89,11 @@ export class JobPanel {
       btn("Cancel", () => void api.cancelJob(ev.id), ui.stop);
     } else {
       if (ev.state === "done" && ev.kind === "extract" && ev.output) btn("Open folder", () => void openPath(ev.output!).catch(() => undefined), ui.folderOpen, "primary");
-      if (ev.state === "done" && ev.kind === "create" && ev.output) {
+      const openable = ev.kind === "create" || ev.kind === "convert" || ev.kind === "repair";
+      if (ev.state === "done" && (ev.kind === "sfx" || ev.kind === "protect") && ev.output) {
+        btn("Show in folder", () => void revealItemInDir(ev.output!).catch(() => undefined), ui.folderOpen);
+      }
+      if (ev.state === "done" && openable && ev.output && !ev.output.toLowerCase().endsWith(".exe")) {
         btn("Open", () => this.openArchive(ev.output!), ui.open, "primary");
         btn("Show in folder", () => void revealItemInDir(ev.output!).catch(() => undefined), ui.folderOpen);
       }
@@ -110,6 +114,14 @@ const PAST: Record<string, string> = {
   Adding: "Added",
   Deleting: "Deleted",
   Testing: "Tested",
+  Renaming: "Renamed",
+  Repairing: "Repaired",
+  Scanning: "Scanned",
+  Converting: "Converted",
+  Checking: "Checked",
+  Calculating: "Calculated",
+  Running: "Ran",
+  Making: "Made",
 };
 
 /** "Extracting x" becomes "Extracted x" once a job finishes. */

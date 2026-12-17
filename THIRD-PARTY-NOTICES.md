@@ -5,7 +5,7 @@ also ships the following unmodified third-party software.
 
 ## 7-Zip
 
-- Files: `bin/7z.exe`, `bin/7z.dll`, `bin/License.txt`
+- Files: `bin/7z.exe`, `bin/7z.dll`, `bin/7z.sfx` (the self-extractor module), `bin/License.txt`
 - Author: Igor Pavlov, https://www.7-zip.org
 - Source and releases: https://github.com/ip7z/7zip
 - Version: 26.01
@@ -20,7 +20,7 @@ replace `bin/7z.exe` and `bin/7z.dll` with any other 7-Zip build of your own.
 ## Rust and JavaScript libraries
 
 The app is built with Tauri, tar, flate2, xz2 (liblzma), bzip2, zstd, walkdir,
-serde and other crates and npm packages, each under MIT, Apache-2.0 or BSD
+serde, reed-solomon-erasure, sha2, crc32fast, winreg and other crates and npm packages, each under MIT, Apache-2.0 or BSD
 licenses. Run `cargo tree` in `src-tauri` and `npm ls` for the full list.
 
 ## Trademarks

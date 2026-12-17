@@ -122,6 +122,8 @@ pub fn list(archive: &Path) -> EngineResult<Listing> {
         solid: true,
         physical_size: size,
         can_modify: false,
+        comment: None,
+        has_recovery: false,
         entries,
     })
 }
@@ -420,7 +422,7 @@ mod tests {
         for codec in [Codec::Gzip, Codec::Xz, Codec::Bzip2, Codec::Zstd] {
             let arc = dir.path().join(format!("out.{}", codec.name()));
             let cancel = CancelToken::default();
-            create(&arc, &[src.clone()], codec, Level::Balanced, &cancel, &mut |_| {}).unwrap();
+            create(&arc, std::slice::from_ref(&src), codec, Level::Balanced, &cancel, &mut |_| {}).unwrap();
             let l = list(&arc).unwrap();
             let files: Vec<_> = l.entries.iter().filter(|e| !e.is_dir).map(|e| e.path.clone()).collect();
             assert!(files.contains(&"folder/a.txt".to_string()), "{codec:?} {files:?}");

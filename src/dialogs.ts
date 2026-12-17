@@ -1,7 +1,8 @@
 // Modal dialogs: password, extract, create, settings, about, confirm.
+// The Tools dialogs (info, protect, convert, results) live in tools.ts.
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
-import { api, FORMAT_EXT, type AppInfo, type CreateFormat, type Level, type Overwrite, type Settings } from "./api";
+import { api, errorText, FORMAT_EXT, type AppInfo, type CreateFormat, type Level, type Overwrite, type Settings } from "./api";
 import { ui } from "./icons";
 import { applyTheme, BUILTIN_THEMES, customThemes, loadCustomThemes } from "./themes";
 import { baseName, h, passwordStrength, plural } from "./util";
@@ -11,13 +12,13 @@ import riddleLogo from "./assets/riddle-coding-logo.png";
 export const PORTFOLIO_URL = "https://riddlecoding.com";
 export const REPO_URL = "https://github.com/DanRiddle/Riddle-RAR";
 
-interface ModalHandle {
+export interface ModalHandle {
   close(): void;
   root: HTMLElement;
 }
 
 /** Opens a modal. Escape or a click on the backdrop calls `onCancel`. */
-function modal(title: string, body: (Node | null)[], footer: Node[], onCancel: () => void, wide = false): ModalHandle {
+export function modal(title: string, body: (Node | null)[], footer: Node[], onCancel: () => void, wide = false): ModalHandle {
   const closeBtn = h("button", { class: "iconbtn", title: "Close", "aria-label": "Close" });
   closeBtn.innerHTML = ui.close;
   const box = h(
@@ -60,7 +61,7 @@ function modal(title: string, body: (Node | null)[], footer: Node[], onCancel: (
   return handle;
 }
 
-function button(label: string, cls: string, onclick: () => void, icon?: string): HTMLButtonElement {
+export function button(label: string, cls: string, onclick: () => void, icon?: string): HTMLButtonElement {
   const b = h("button", { class: `btn ${cls}`, type: "button" });
   if (icon) b.insertAdjacentHTML("beforeend", icon);
   b.append(label);
@@ -68,7 +69,7 @@ function button(label: string, cls: string, onclick: () => void, icon?: string):
   return b;
 }
 
-function segmented<T extends string>(options: { value: T; label: string; hint?: string }[], value: T, onChange: (v: T) => void) {
+export function segmented<T extends string>(options: { value: T; label: string; hint?: string }[], value: T, onChange: (v: T) => void) {
   const wrap = h("div", { class: "seg", role: "radiogroup" });
   let cur = value;
   const render = () => {
@@ -88,7 +89,7 @@ function segmented<T extends string>(options: { value: T; label: string; hint?: 
   return { el: wrap, get: () => cur, set: (v: T) => ((cur = v), render()) };
 }
 
-function passwordField(label: string, onEnter?: () => void, withMeter = false) {
+export function passwordField(label: string, onEnter?: () => void, withMeter = false) {
   const input = h("input", { class: "input", type: "password", autocomplete: "off", spellcheck: "false" });
   const eye = h("button", { class: "iconbtn", type: "button", title: "Show password", "aria-label": "Show password" });
   eye.innerHTML = ui.eye;
@@ -284,6 +285,8 @@ export interface CreateChoice {
   password: string | null;
   encryptNames: boolean;
   volumeSize: number | null;
+  /** Make a self-extracting .exe (7z only). */
+  sfx: boolean;
 }
 
 const FORMATS: { value: CreateFormat; label: string; hint: string }[] = [
@@ -303,10 +306,10 @@ const VOLUMES: { value: string; label: string; bytes: number | null }[] = [
   { value: "4g", label: "4 GB (FAT32)", bytes: 4 * 1024 ** 3 - 1 },
 ];
 
-function replaceExt(path: string, ext: string): string {
+export function replaceExt(path: string, ext: string): string {
   const name = baseName(path);
   const dir = path.slice(0, path.length - name.length);
-  const known = Object.values(FORMAT_EXT).sort((a, b) => b.length - a.length);
+  const known = [...Object.values(FORMAT_EXT), "exe"].sort((a, b) => b.length - a.length);
   const lower = name.toLowerCase();
   const hit = known.find((e) => lower.endsWith(`.${e}`));
   const stem = hit ? name.slice(0, name.length - hit.length - 1) : name;
@@ -316,6 +319,7 @@ function replaceExt(path: string, ext: string): string {
 export async function createDialog(initialSources: string[], settings: Settings): Promise<CreateChoice | null> {
   let sources = initialSources.slice();
   let format: CreateFormat = settings.createFormat;
+  const canSfx = await api.sfxAvailable();
   const dest = h("input", { class: "input", spellcheck: "false" });
   if (sources.length) dest.value = await api.suggestArchivePath(sources, FORMAT_EXT[format]);
 
@@ -340,7 +344,7 @@ export async function createDialog(initialSources: string[], settings: Settings)
       if (!fresh.length) return;
       const wasEmpty = !sources.length;
       sources = sources.concat(fresh);
-      if (wasEmpty || !dest.value) dest.value = await api.suggestArchivePath(sources, FORMAT_EXT[format]);
+      if (wasEmpty || !dest.value) dest.value = await api.suggestArchivePath(sources, destExt());
       renderSources();
     };
 
@@ -349,6 +353,19 @@ export async function createDialog(initialSources: string[], settings: Settings)
     const encRow = h("label", { class: "check" }, encNames, "Also hide file names (7z only)");
     const pwNote = h("p", { class: "hint" });
     const volume = h("select", { class: "input" }, ...VOLUMES.map((v) => h("option", { value: v.value }, v.label)));
+    const sfx = h("input", { type: "checkbox" });
+    const sfxRow = h(
+      "label",
+      { class: "check", title: "A self-extracting archive is an .exe that unpacks itself on any Windows PC, no archiver needed" },
+      sfx,
+      "Self-extracting .exe (SFX, 7z only)",
+    );
+    const wantSfx = () => canSfx && format === "7z" && sfx.checked;
+    const destExt = () => (wantSfx() ? "exe" : FORMAT_EXT[format]);
+    sfx.addEventListener("change", () => {
+      if (dest.value) dest.value = replaceExt(dest.value, destExt());
+      volume.disabled = wantSfx() || !(format === "7z" || format === "zip");
+    });
 
     const syncFormat = () => {
       const canPw = format === "7z" || format === "zip";
@@ -360,8 +377,10 @@ export async function createDialog(initialSources: string[], settings: Settings)
           ? "ZIP uses AES-256. File names stay visible in ZIP."
           : "7z uses AES-256 encryption."
         : "TAR formats can't be password protected. Pick 7z or ZIP for a password.";
-      volume.disabled = !(format === "7z" || format === "zip");
-      if (dest.value) dest.value = replaceExt(dest.value, FORMAT_EXT[format]);
+      sfx.disabled = !canSfx || format !== "7z";
+      sfxRow.style.opacity = canSfx && format === "7z" ? "1" : ".5";
+      volume.disabled = wantSfx() || !(format === "7z" || format === "zip");
+      if (dest.value) dest.value = replaceExt(dest.value, destExt());
     };
     const fmt = segmented(FORMATS, format, (v) => {
       format = v;
@@ -381,9 +400,9 @@ export async function createDialog(initialSources: string[], settings: Settings)
       const p = await saveDialog({
         title: "Save archive as",
         defaultPath: dest.value || undefined,
-        filters: [{ name: FORMAT_EXT[format].toUpperCase(), extensions: [FORMAT_EXT[format].split(".").pop()!] }],
+        filters: [{ name: destExt().toUpperCase(), extensions: [destExt().split(".").pop()!] }],
       });
-      if (p) dest.value = replaceExt(p, FORMAT_EXT[format]);
+      if (p) dest.value = replaceExt(p, destExt());
     });
 
     const finish = async (ok: boolean) => {
@@ -406,7 +425,8 @@ export async function createDialog(initialSources: string[], settings: Settings)
         level: level.get(),
         password: canPw && pw.input.value ? pw.input.value : null,
         encryptNames: format === "7z" && encNames.checked,
-        volumeSize: canPw ? vol : null,
+        volumeSize: canPw && !wantSfx() ? vol : null,
+        sfx: wantSfx(),
       });
     };
     const createBtn = button("Create", "primary", () => void finish(true), ui.create);
@@ -421,8 +441,8 @@ export async function createDialog(initialSources: string[], settings: Settings)
         h(
           "details",
           { class: "advanced" },
-          h("summary", {}, "Password and splitting"),
-          h("div", { style: "display:grid;gap:14px" }, pw.el, encRow, pwNote, h("div", { class: "field" }, h("label", {}, "Split into parts"), volume)),
+          h("summary", {}, "Password, splitting and self-extracting"),
+          h("div", { style: "display:grid;gap:14px" }, pw.el, encRow, pwNote, h("div", { class: "field" }, h("label", {}, "Split into parts"), volume), sfxRow),
         ),
       ],
       [button("Cancel", "", () => void finish(false)), createBtn],
@@ -488,7 +508,7 @@ export async function settingsDialog(settings: Settings, info: AppInfo | null, o
   };
   renderThemes();
 
-  const check = (label: string, key: "openFolderAfterExtract" | "confirmDelete") => {
+  const check = (label: string, key: "openFolderAfterExtract" | "confirmDelete" | "showPreview") => {
     const c = h("input", { type: "checkbox", checked: s[key] });
     c.addEventListener("change", () => {
       s = { ...s, [key]: c.checked };
@@ -509,6 +529,36 @@ export async function settingsDialog(settings: Settings, info: AppInfo | null, o
     },
   );
 
+  const recovery = segmented<string>(
+    [1, 3, 5, 10, 20].map((n) => ({ value: String(n), label: `${n}%` })),
+    String(s.recoveryPercent),
+    (v) => {
+      s = { ...s, recoveryPercent: Number(v) };
+      save();
+    },
+  );
+
+  // Explorer right-click menu (Windows only).
+  const menuStatus = await api.explorerMenuStatus().catch(() => ({ supported: false, installed: false }));
+  const menuBox = h("input", { type: "checkbox", checked: menuStatus.installed });
+  const menuNote = h("small", { class: "hint" }, "Right-click files and folders in Explorer to compress or extract them. On Windows 11 it's under \"Show more options\".");
+  menuBox.addEventListener("change", async () => {
+    menuBox.disabled = true;
+    try {
+      const st = await api.setExplorerMenu(menuBox.checked);
+      menuBox.checked = st.installed;
+      s = { ...s, explorerMenu: st.installed };
+    } catch (e) {
+      menuBox.checked = !menuBox.checked;
+      menuNote.textContent = `Couldn't change the Explorer menu: ${errorText(e)}`;
+    } finally {
+      menuBox.disabled = false;
+    }
+  });
+  const menuRow = menuStatus.supported
+    ? h("div", { class: "field" }, h("label", { class: "check" }, menuBox, "Add Riddle-RAR to the Explorer right-click menu"), menuNote)
+    : null;
+
   modal(
     "Settings",
     [
@@ -522,6 +572,15 @@ export async function settingsDialog(settings: Settings, info: AppInfo | null, o
       h("div", { class: "field" }, h("span", { class: "label" }, "When extracted files already exist"), ow.el),
       check("Open the folder after extracting", "openFolderAfterExtract"),
       check("Ask before deleting files from an archive", "confirmDelete"),
+      check("Show the preview pane (F3)", "showPreview"),
+      menuRow,
+      h(
+        "div",
+        { class: "field" },
+        h("span", { class: "label" }, "Recovery data size for Protect"),
+        recovery.el,
+        h("small", { class: "hint" }, "More recovery data can repair bigger damage but takes more disk space. 5% is a good default."),
+      ),
       info
         ? h(
             "dl",

@@ -1,14 +1,31 @@
 // Riddle-RAR UI entry point: wires the toolbar, browser, dialogs and jobs together.
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
 import { startDrag } from "@crabnebula/tauri-plugin-drag";
-import { api, errorText, isCmdError, looksLikeArchive, type AppInfo, type Entry, type JobEvent, type Settings } from "./api";
+import {
+  api,
+  errorText,
+  FORMAT_EXT,
+  isCmdError,
+  looksLikeArchive,
+  type AppInfo,
+  type Benchmark,
+  type Checksums,
+  type Entry,
+  type Health,
+  type JobEvent,
+  type ScanReport,
+  type Settings,
+  type ShellRequest,
+} from "./api";
 import { ArchiveModel, FileList, FolderTree, parentOf } from "./browser";
 import { aboutDialog, askPassword, choose, confirm, createDialog, extractDialog, PORTFOLIO_URL, settingsDialog } from "./dialogs";
 import { fileIcon, ui } from "./icons";
 import { JobPanel } from "./jobs";
+import { archiveInfoDialog, benchmarkDialog, checksumDialog, convertDialog, healthDialog, protectDialog, renameDialog, scanDialog } from "./tools";
 import { applyTheme, BUILTIN_THEMES, customThemes, loadCustomThemes } from "./themes";
 import { $, baseName, debounce, dirName, formatSize, h, plural } from "./util";
 import appIcon from "./assets/app-icon.png";
@@ -25,8 +42,12 @@ const passwords = new Map<string, string>();
 /** Extract jobs whose folder should open when they finish. */
 const openWhenDone = new Set<number>();
 /** Jobs to retry with a password if they fail for lack of one. */
-const retryWithPassword = new Map<number, (pw: string) => Promise<number>>();
+const retryWithPassword = new Map<number, { archive: string; run: (pw: string) => Promise<number> }>();
+/** The file a scan or damage check job is about. */
+const jobPaths = new Map<number, string>();
 let draggingOut = false;
+/** Checksum jobs started for a file inside the archive: job id to the name to show. */
+const checksumLabels = new Map<number, string>();
 
 // ------------------------------------------------------------ elements
 
@@ -34,7 +55,10 @@ const listEl = $("#list");
 const list = new FileList(listEl, {
   open: (e) => void openEntry(e),
   context: (ev, items) => showContextMenu(ev, items),
-  selectionChanged: () => updateStatus(),
+  selectionChanged: () => {
+    updateStatus();
+    schedulePreview();
+  },
   dragOut: (items) => void dragOut(items),
 });
 const tree = new FolderTree($("#tree"), (dir) => navigate(dir));
@@ -60,6 +84,7 @@ toolbarButton("#btn-new", ui.create, "New", () => void createFlow([]));
 toolbarButton("#btn-add", ui.add, "Add", () => void addFlow());
 toolbarButton("#btn-test", ui.test, "Test", () => void testFlow());
 toolbarButton("#btn-delete", ui.trash, "Delete", () => void deleteFlow(list.selected()));
+toolbarButton("#btn-tools", ui.tools, "Tools", () => showToolsMenu($("#btn-tools")));
 iconButton("#btn-theme", ui.theme, () => showThemeMenu($("#btn-theme")));
 iconButton("#btn-settings", ui.settings, () => void openSettings());
 iconButton("#btn-about", ui.info, () => aboutDialog(info));
@@ -132,6 +157,7 @@ async function openArchive(path: string, keepDir = false): Promise<void> {
       void getCurrentWindow().setTitle(`${model.name} - Riddle-RAR`);
       navigate(keepDir && model.hasDir(prevDir) ? prevDir : "");
       renderChips();
+      renderPreview();
       list.focus();
       settings = await api.getSettings();
       return;
@@ -221,12 +247,18 @@ function renderChips(): void {
   if (!model) return chips.replaceChildren();
   const l = model.listing;
   const out: Node[] = [h("span", { class: "chip accent" }, l.format.toUpperCase())];
-  if (l.method) out.push(h("span", { class: "chip", title: "Compression method" }, l.method.split(" ")[0]));
+  if (l.method) out.push(h("span", { class: "chip opt", title: "Compression method" }, l.method.split(" ")[0]));
   if (l.solid) out.push(h("span", { class: "chip", title: "Solid archive: files are compressed together" }, "Solid"));
   if (model.anyEncrypted || passwords.has(l.path)) {
     const c = h("span", { class: "chip", title: "Password protected" });
     c.innerHTML = ui.lock;
     c.append("Encrypted");
+    out.push(c);
+  }
+  if (l.hasRecovery) {
+    const c = h("span", { class: "chip", title: "A recovery file (.rrec) is next to this archive, so damage can be repaired" });
+    c.innerHTML = ui.shield;
+    c.append("Recovery data");
     out.push(c);
   }
   if (!l.canModify) out.push(h("span", { class: "chip", title: "This format can be opened and extracted, not changed" }, "Read-only"));
@@ -343,7 +375,7 @@ async function extractFlow(items?: Entry[]): Promise<void> {
   const run = (pw: string | null) =>
     api.startExtract({ archive, dest: choice.dest, items: paths, base, password: pw, overwrite: choice.overwrite });
   const id = await run(passwords.get(archive) ?? null);
-  retryWithPassword.set(id, run);
+  retryWithPassword.set(id, { archive, run });
   if (choice.openAfter) openWhenDone.add(id);
 }
 
@@ -356,7 +388,7 @@ async function quickExtract(items: Entry[]): Promise<void> {
   const run = (pw: string | null) =>
     api.startExtract({ archive, dest, items: paths, base: items.length && !query ? cwd : "", password: pw, overwrite: settings.overwrite });
   const id = await run(passwords.get(archive) ?? null);
-  retryWithPassword.set(id, run);
+  retryWithPassword.set(id, { archive, run });
   if (settings.openFolderAfterExtract) openWhenDone.add(id);
 }
 
@@ -381,7 +413,7 @@ async function addFlow(paths?: string[]): Promise<void> {
   const inside = query ? "" : cwd;
   const run = (pw: string | null) => api.startAdd(archive, sources!, inside, pw);
   const id = await run(passwords.get(archive) ?? null);
-  retryWithPassword.set(id, run);
+  retryWithPassword.set(id, { archive, run });
 }
 
 async function deleteFlow(items: Entry[]): Promise<void> {
@@ -395,7 +427,7 @@ async function deleteFlow(items: Entry[]): Promise<void> {
   const paths = items.map((e) => e.path);
   const run = (pw: string | null) => api.startDelete(archive, paths, pw);
   const id = await run(passwords.get(archive) ?? null);
-  retryWithPassword.set(id, run);
+  retryWithPassword.set(id, { archive, run });
 }
 
 async function testFlow(): Promise<void> {
@@ -403,7 +435,7 @@ async function testFlow(): Promise<void> {
   const archive = model.listing.path;
   const run = (pw: string | null) => api.startTest(archive, pw);
   const id = await run(passwords.get(archive) ?? null);
-  retryWithPassword.set(id, run);
+  retryWithPassword.set(id, { archive, run });
 }
 
 async function jobFinished(ev: JobEvent): Promise<void> {
@@ -411,24 +443,39 @@ async function jobFinished(ev: JobEvent): Promise<void> {
   retryWithPassword.delete(ev.id);
   const wantOpen = openWhenDone.delete(ev.id);
   if (ev.state === "failed" && retry && (ev.errorKind === "passwordRequired" || ev.errorKind === "wrongPassword")) {
-    const archive = model?.listing.path ?? "";
+    const { archive } = retry;
     const pw = await askPassword(baseName(archive), ev.errorKind === "wrongPassword");
     if (pw !== null) {
       passwords.set(archive, pw);
-      const id = await retry(pw);
+      const id = await retry.run(pw);
       retryWithPassword.set(id, retry);
       if (wantOpen) openWhenDone.add(id);
     }
     return;
   }
+  const checksumLabel = checksumLabels.get(ev.id);
+  checksumLabels.delete(ev.id);
+  const jobPath = jobPaths.get(ev.id) ?? "";
+  jobPaths.delete(ev.id);
   if (ev.state === "done") {
     if (ev.kind === "test") toast(`${ev.title.replace(/^Testing /, "")} is OK. No errors found.`, "ok");
     if (ev.kind === "extract" && wantOpen && ev.output) openInSystem(ev.output);
     if (ev.kind === "create" && ev.output) toast(`Created ${baseName(ev.output)}`, "ok");
+    if (ev.kind === "convert" && ev.output) toast(`Converted to ${baseName(ev.output)}`, "ok");
+    if (ev.kind === "sfx" && ev.output) toast(`Made ${baseName(ev.output)}. It unpacks itself when run.`, "ok");
+    if (ev.kind === "protect") toast("Recovery data added. Keep the .rrec file next to the archive.", "ok");
+    if (ev.kind === "repair" && ev.output) toast(`Repaired. Saved as ${baseName(ev.output)}`, "ok", 9000);
+    if (ev.kind === "scan" && ev.result) scanDialog(jobPath, ev.result as ScanReport);
+    if (ev.kind === "checksum" && ev.result) checksumDialog(ev.result as Checksums, checksumLabel);
+    if (ev.kind === "benchmark" && ev.result) benchmarkDialog(ev.result as Benchmark);
+    if (ev.kind === "verify" && ev.result) {
+      healthDialog(jobPath, ev.result as Health, () => void api.startRepair(jobPath), () => void testPath(jobPath));
+    }
   } else if (ev.state === "failed") {
     toast(`${ev.title} failed: ${ev.error ?? "unknown error"}`, "error");
   }
-  if ((ev.kind === "add" || ev.kind === "delete") && model && ev.archive === model.listing.path) {
+  const refresh = ["add", "delete", "rename", "protect"].includes(ev.kind);
+  if (refresh && model && ev.archive === model.listing.path) {
     await openArchive(model.listing.path, true);
   }
 }
@@ -552,7 +599,15 @@ function showContextMenu(ev: MouseEvent, items: Entry[]): void {
       { label: "Copy path inside archive", icon: ui.copy, run: () => void navigator.clipboard.writeText(items.map((e) => e.path).join("\n")) },
     );
     if (query && one) entries.push({ label: "Show in folder", icon: ui.open, run: () => (navigate(parentOf(one.path)), list.selectPath(one.path)) });
-    entries.push("sep", { label: "Delete", icon: ui.trash, kbd: "Del", disabled: !canModify, run: () => void deleteFlow(items) });
+    if (one && !one.isDir) {
+      entries.push(
+        { label: "Preview", icon: ui.preview, kbd: "F3", on: settings.showPreview, run: () => void togglePreview(true) },
+        { label: "Checksums (CRC32, SHA-256)", icon: ui.hash, run: () => void checksumEntry(one) },
+      );
+    }
+    entries.push("sep");
+    if (one) entries.push({ label: "Rename…", icon: ui.rename, kbd: "F2", disabled: !canModify, run: () => void renameFlow(one) });
+    entries.push({ label: "Delete", icon: ui.trash, kbd: "Del", disabled: !canModify, run: () => void deleteFlow(items) });
   } else {
     entries.push(
       { label: "Extract all…", icon: ui.extract, run: () => void extractFlow([]) },
@@ -589,6 +644,303 @@ async function openSettings(): Promise<void> {
   await settingsDialog(settings, info, (s) => {
     void api.saveSettings(s).then((saved) => (settings = saved));
   });
+}
+
+// ------------------------------------------------------------ tools
+
+let sfxOk = false;
+
+/** The open archive, or one the user picks. */
+async function targetArchive(title: string, extensions?: string[]): Promise<string | null> {
+  if (model) return model.listing.path;
+  const p = await openDialog({
+    title,
+    multiple: false,
+    filters: [{ name: "Archives", extensions: extensions ?? ["7z", "zip", "rar", "tar", "gz", "tgz", "xz", "bz2", "zst", "iso", "cab", "wim", "001"] }, { name: "All files", extensions: ["*"] }],
+  });
+  return typeof p === "string" ? p : null;
+}
+
+async function pickAnyFile(title: string): Promise<string | null> {
+  const p = await openDialog({ title, multiple: false });
+  return typeof p === "string" ? p : null;
+}
+
+async function testPath(archive: string): Promise<void> {
+  const run = (pw: string | null) => api.startTest(archive, pw);
+  const id = await run(passwords.get(archive) ?? null);
+  retryWithPassword.set(id, { archive, run });
+}
+
+async function testAnyFlow(): Promise<void> {
+  if (model) return testFlow();
+  const p = await targetArchive("Test an archive");
+  if (p) await testPath(p);
+}
+
+async function scanFlow(path?: string): Promise<void> {
+  const target = path ?? (model ? model.listing.path : await pickAnyFile("Scan a file for viruses"));
+  if (!target) return;
+  const id = await api.startScan(target);
+  jobPaths.set(id, target);
+}
+
+async function protectFlow(): Promise<void> {
+  const archive = await targetArchive("Protect an archive with recovery data");
+  if (!archive) return;
+  const pct = await protectDialog(baseName(archive), settings.recoveryPercent);
+  if (pct === null) return;
+  if (pct !== settings.recoveryPercent) settings = await api.saveSettings({ ...settings, recoveryPercent: pct });
+  await api.startProtect(archive, pct);
+}
+
+async function checkFlow(): Promise<void> {
+  const archive = await targetArchive("Check an archive for damage");
+  if (!archive) return;
+  const id = await api.startCheckRecovery(archive);
+  jobPaths.set(id, archive);
+}
+
+async function convertFlow(): Promise<void> {
+  const archive = await targetArchive("Convert an archive");
+  if (!archive) return;
+  const choice = await convertDialog(baseName(archive), settings);
+  if (!choice) return;
+  const run = (pw: string | null) => api.startConvert(archive, choice.format, choice.level, pw, choice.newPassword);
+  const id = await run(passwords.get(archive) ?? null);
+  retryWithPassword.set(id, { archive, run });
+}
+
+async function sfxFlow(): Promise<void> {
+  const archive = await targetArchive("Make a 7z archive self-extracting", ["7z"]);
+  if (!archive) return;
+  if (!archive.toLowerCase().endsWith(".7z")) {
+    const ok = await confirm(
+      "7z archives only",
+      "Self-extracting files are made from 7z archives. Convert this archive to 7z first (Tools > Convert), then make it self-extracting.",
+      "Convert now",
+    );
+    if (ok) await convertFlow();
+    return;
+  }
+  await api.startMakeSfx(archive);
+}
+
+async function checksumFlow(): Promise<void> {
+  const path = model ? model.listing.path : await pickAnyFile("Calculate checksums of a file");
+  if (path) await api.startChecksum(path);
+}
+
+/** Checksums of a file inside the archive: extract it to temp, then hash it. */
+async function checksumEntry(e: Entry): Promise<void> {
+  if (!model) return;
+  const archive = model.listing.path;
+  try {
+    const [path] = await withPassword(archive, (pw) => api.extractTemp(archive, [e.path], parentOf(e.path), pw));
+    const id = await api.startChecksum(path);
+    checksumLabels.set(id, e.path);
+  } catch (err) {
+    if (!(isCmdError(err) && err.kind === "cancelled")) toast(`Couldn't read ${baseName(e.path)}: ${errorText(err)}`, "error");
+  }
+}
+
+async function renameFlow(e: Entry): Promise<void> {
+  if (!model || !model.listing.canModify) return;
+  const oldName = baseName(e.path);
+  const name = await renameDialog(oldName, e.isDir);
+  if (!name || !model) return;
+  const parent = parentOf(e.path);
+  if (model.childrenOf(parent).some((x) => baseName(x.path).toLowerCase() === name.toLowerCase() && x.path !== e.path)) {
+    toast(`There is already an item called ${name} here.`, "error");
+    return;
+  }
+  const archive = model.listing.path;
+  const run = (pw: string | null) => api.startRename(archive, e.path, name, pw);
+  const id = await run(passwords.get(archive) ?? null);
+  retryWithPassword.set(id, { archive, run });
+}
+
+function showToolsMenu(anchor: HTMLElement): void {
+  const r = anchor.getBoundingClientRect();
+  const open = model !== null;
+  const windows = info?.platform === "windows";
+  const items: MenuItem[] = [
+    { label: "Archive info", icon: ui.info, kbd: "Ctrl I", disabled: !open, run: () => model && archiveInfoDialog(model, model.anyEncrypted || passwords.has(model.listing.path)) },
+    { label: "Find in archive", icon: ui.search, kbd: "Ctrl F", disabled: !open, run: () => (searchInput.focus(), searchInput.select()) },
+    { label: "Preview pane", icon: ui.preview, kbd: "F3", on: settings.showPreview, run: () => void togglePreview() },
+    "sep",
+    { label: windows ? "Scan for viruses" : "Scan for viruses (Windows only)", icon: ui.shield, disabled: !windows, run: () => void scanFlow() },
+    { label: "Test for errors", icon: ui.test, run: () => void testAnyFlow() },
+    { label: "Protect (add recovery data)…", icon: ui.shield, run: () => void protectFlow() },
+    { label: "Check and repair…", icon: ui.repair, run: () => void checkFlow() },
+    "sep",
+    { label: "Convert to another format…", icon: ui.convert, run: () => void convertFlow() },
+    { label: "Make self-extracting (.exe)", icon: ui.sfx, disabled: !sfxOk, run: () => void sfxFlow() },
+    { label: open ? "Checksums of this archive" : "Checksums of a file…", icon: ui.hash, run: () => void checksumFlow() },
+    "sep",
+    { label: "Benchmark", icon: ui.gauge, run: () => void api.startBenchmark() },
+  ];
+  menu(r.left, r.bottom + 6, items);
+}
+
+// ------------------------------------------------------------ preview pane
+
+const previewEl = $("#preview");
+let previewToken = 0;
+const PREVIEW_IMAGE = ["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif"];
+/** Unknown files bigger than this aren't extracted just to find out they can't be shown. */
+const PREVIEW_PROBE_MAX = 2 * 1024 * 1024;
+
+const schedulePreview = debounce(() => renderPreview(), 160);
+
+async function togglePreview(force?: boolean): Promise<void> {
+  const show = force ?? !settings.showPreview;
+  if (show !== settings.showPreview) settings = await api.saveSettings({ ...settings, showPreview: show });
+  renderPreview();
+}
+
+function renderPreview(): void {
+  const token = ++previewToken;
+  previewEl.hidden = !(model && settings.showPreview);
+  if (previewEl.hidden || !model) return;
+  const close = h("button", { class: "iconbtn", title: "Hide preview (F3)", "aria-label": "Hide preview" });
+  close.innerHTML = ui.close;
+  close.addEventListener("click", () => void togglePreview(false));
+  const body = h("div", { class: "pv-body" });
+  const sel = list.selected();
+  const one = sel.length === 1 ? sel[0] : null;
+  previewEl.replaceChildren(h("header", {}, h("b", { title: one?.path ?? "" }, one ? baseName(one.path) : "Preview"), close), body);
+  if (!one) {
+    body.append(h("div", { class: "empty" }, sel.length ? `${plural(sel.length, "item")} selected · ${formatSize(sel.reduce((n, e) => n + model!.sizeOf(e), 0))}` : "Select a file to preview it."));
+    return;
+  }
+  const facts = h("dl", { class: "kv" });
+  const fact = (k: string, v: string | null | undefined) => v && facts.append(h("dt", {}, k), h("dd", {}, v));
+  if (one.isDir) {
+    const kids = model.childrenOf(one.path);
+    fact("Folder", one.path);
+    fact("Contains", plural(kids.length, "item"));
+    fact("Size", formatSize(model.sizeOf(one)));
+    body.append(facts);
+    return;
+  }
+  fact("Size", formatSize(one.size));
+  if (one.packed !== null) fact("Packed", formatSize(one.packed));
+  fact("Modified", one.modified);
+  fact("CRC32", one.crc);
+  fact("Method", one.method);
+  if (one.encrypted) fact("Encrypted", "Yes");
+  const slot = h("div", {});
+  body.append(slot, facts);
+
+  const ext = one.path.slice(one.path.lastIndexOf(".") + 1).toLowerCase();
+  const isImage = PREVIEW_IMAGE.includes(ext);
+  if (!isImage && one.size > PREVIEW_PROBE_MAX) {
+    slot.append(h("div", { class: "empty" }, "No preview for this file. Double-click to open it."));
+    return;
+  }
+  const archive = model.listing.path;
+  const load = async (ask: boolean) => {
+    slot.replaceChildren(h("div", { class: "empty" }, "Loading preview…"));
+    try {
+      const data = ask
+        ? await withPassword(archive, (pw) => api.previewFile(archive, one.path, one.size, pw))
+        : await api.previewFile(archive, one.path, one.size, passwords.get(archive) ?? null);
+      if (token !== previewToken) return;
+      if (data.kind === "image" && data.dataUrl) slot.replaceChildren(h("img", { src: data.dataUrl, alt: baseName(one.path) }));
+      else if (data.kind === "text" && data.text !== null)
+        slot.replaceChildren(h("pre", {}, data.text), data.truncated ? h("small", { class: "hint" }, "Showing the first 256 KB.") : "");
+      else slot.replaceChildren(h("div", { class: "empty" }, data.note ?? "No preview."));
+    } catch (e) {
+      if (token !== previewToken) return;
+      if (isCmdError(e) && (e.kind === "passwordRequired" || e.kind === "wrongPassword")) {
+        const unlock = h("button", { class: "btn small" }, "Enter password to preview");
+        unlock.addEventListener("click", () => void load(true));
+        slot.replaceChildren(h("div", { class: "empty" }, "This file is encrypted.", h("br"), unlock));
+      } else if (!(isCmdError(e) && e.kind === "cancelled")) {
+        slot.replaceChildren(h("div", { class: "empty" }, `Couldn't preview: ${errorText(e)}`));
+      }
+    }
+  };
+  if (one.encrypted && !passwords.has(archive)) {
+    const unlock = h("button", { class: "btn small" }, "Enter password to preview");
+    unlock.addEventListener("click", () => void load(true));
+    slot.append(h("div", { class: "empty" }, "This file is encrypted.", h("br"), unlock));
+    return;
+  }
+  void load(false);
+}
+
+// ------------------------------------------------------------ Explorer menu and "Open with"
+
+/** Requests that arrive close together (one per selected file) are merged per action. */
+const pendingRequests = new Map<ShellRequest["action"], string[]>();
+let requestTimer = 0;
+
+function queueRequest(r: ShellRequest): void {
+  const paths = pendingRequests.get(r.action) ?? [];
+  for (const p of r.paths) if (!paths.includes(p)) paths.push(p);
+  pendingRequests.set(r.action, paths);
+  window.clearTimeout(requestTimer);
+  requestTimer = window.setTimeout(() => void flushRequests(), 450);
+}
+
+async function flushRequests(): Promise<void> {
+  const batch = [...pendingRequests];
+  pendingRequests.clear();
+  for (const [action, paths] of batch) {
+    try {
+      await runRequest(action, paths);
+    } catch (e) {
+      if (!(isCmdError(e) && e.kind === "cancelled")) toast(`Couldn't do that: ${errorText(e)}`, "error");
+    }
+  }
+}
+
+async function runRequest(action: ShellRequest["action"], paths: string[]): Promise<void> {
+  switch (action) {
+    case "open": {
+      const archives = paths.filter(looksLikeArchive);
+      if (archives.length) return openArchive(archives[0]);
+      return createFlow(paths);
+    }
+    case "add":
+      return createFlow(paths);
+    case "zip":
+    case "7z":
+      return quickCreate(paths, action);
+    case "extract-here":
+    case "extract-to":
+      for (const p of paths) await extractNextTo(p, action === "extract-here");
+      return;
+    case "extract":
+      await openArchive(paths[0]);
+      if (model && model.listing.path === paths[0]) await extractFlow([]);
+      return;
+    case "scan":
+      for (const p of paths) await scanFlow(p);
+      return;
+  }
+}
+
+/** "Compress to ZIP / 7z" from Explorer: no dialog, default settings, next to the files. */
+async function quickCreate(sources: string[], format: "zip" | "7z"): Promise<void> {
+  const dest = await api.suggestArchivePath(sources, FORMAT_EXT[format]);
+  await api.startCreate({ dest, sources, format, level: settings.createLevel, password: null, encryptNames: false, volumeSize: null });
+}
+
+/** "Extract here (smart)" and "Extract to its own folder" from Explorer. */
+async function extractNextTo(archive: string, smart: boolean): Promise<void> {
+  let singleRoot = false;
+  if (smart) {
+    const listing = await withPassword(archive, (pw) => api.openArchive(archive, pw));
+    singleRoot = new ArchiveModel(listing).singleRoot();
+  }
+  const dest = await api.extractTarget(archive, singleRoot);
+  const run = (pw: string | null) => api.startExtract({ archive, dest, items: [], base: "", password: pw, overwrite: settings.overwrite });
+  const id = await run(passwords.get(archive) ?? null);
+  retryWithPassword.set(id, { archive, run });
+  if (settings.openFolderAfterExtract) openWhenDone.add(id);
 }
 
 // ------------------------------------------------------------ start screen
@@ -630,10 +982,16 @@ window.addEventListener("keydown", (e) => {
   if (ctrl && k === "f" && model) return e.preventDefault(), searchInput.focus(), searchInput.select();
   if (ctrl && k === "w" && model) return e.preventDefault(), closeArchive();
   if (e.key === "F5" && model) return e.preventDefault(), void openArchive(model.listing.path, true);
+  if (e.key === "F3") return e.preventDefault(), void togglePreview();
+  if (ctrl && k === "i" && model) return e.preventDefault(), archiveInfoDialog(model, model.anyEncrypted || passwords.has(model.listing.path));
   if (typing) return;
   if (ctrl && k === "a" && model) return e.preventDefault(), list.selectAll();
   if ((e.key === "Backspace" || (e.altKey && e.key === "ArrowUp")) && model) return e.preventDefault(), goUp();
   if (e.key === "Delete" && model) return e.preventDefault(), void deleteFlow(list.selected());
+  if (e.key === "F2" && model) {
+    const sel = list.selected();
+    if (sel.length === 1) return e.preventDefault(), void renameFlow(sel[0]);
+  }
   if (e.key === "Escape" && model) return list.clearSelection();
 });
 
@@ -645,15 +1003,14 @@ async function boot(): Promise<void> {
   applyTheme(settings.theme);
   renderRecent();
   updateToolbar();
+  void api.sfxAvailable().then((ok) => (sfxOk = ok));
   api.appInfo().then((i) => {
     info = i;
     if (!i.enginePath) toast("The 7-Zip engine is missing, so archives can't be opened. Reinstall Riddle-RAR.", "error", 15000);
   });
-  const startup = await api.takeStartupFile();
-  if (startup) {
-    if (looksLikeArchive(startup)) await openArchive(startup);
-    else await createFlow([startup]);
-  }
+  void listen<ShellRequest>("external-request", (e) => queueRequest(e.payload));
+  const startup = await api.takeStartupRequest();
+  if (startup) queueRequest(startup);
 }
 
 void boot();

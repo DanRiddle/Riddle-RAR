@@ -23,6 +23,10 @@ export interface Listing {
   solid: boolean;
   physicalSize: number;
   canModify: boolean;
+  /** Archive comment (ZIP and RAR), if any. */
+  comment: string | null;
+  /** A Riddle-RAR recovery file (.rrec) sits next to the archive. */
+  hasRecovery: boolean;
   entries: Entry[];
 }
 
@@ -35,6 +39,59 @@ export interface Settings {
   openFolderAfterExtract: boolean;
   confirmDelete: boolean;
   showRatio: boolean;
+  /** null until the first run decides; then whether the Explorer menu is wanted. */
+  explorerMenu: boolean | null;
+  showPreview: boolean;
+  recoveryPercent: number;
+}
+
+/** What Riddle-RAR was started to do, from a double-click or the Explorer menu. */
+export interface ShellRequest {
+  action: "open" | "add" | "zip" | "7z" | "extract-here" | "extract-to" | "extract" | "scan";
+  paths: string[];
+}
+
+export interface ExplorerMenu {
+  supported: boolean;
+  installed: boolean;
+}
+
+export interface Health {
+  hasRecord: boolean;
+  damagedBlocks: number;
+  totalBlocks: number;
+  repairable: boolean;
+  sizeChanged: boolean;
+}
+
+export interface ScanReport {
+  clean: boolean;
+  threats: string[];
+  scanner: string;
+}
+
+export interface Checksums {
+  path: string;
+  size: number;
+  crc32: string;
+  sha256: string;
+}
+
+export interface Benchmark {
+  ratingMips: number | null;
+  compressMips: number | null;
+  decompressMips: number | null;
+  threads: number | null;
+  cpu: string | null;
+  raw: string;
+}
+
+export interface PreviewData {
+  kind: "image" | "text" | "none";
+  dataUrl: string | null;
+  text: string | null;
+  truncated: boolean;
+  note: string | null;
 }
 
 export interface CustomTheme {
@@ -54,7 +111,9 @@ export interface AppInfo {
 
 export interface JobEvent {
   id: number;
-  kind: "extract" | "create" | "add" | "delete" | "test";
+  kind:
+    | "extract" | "create" | "add" | "delete" | "test" | "rename" | "protect" | "verify"
+    | "repair" | "scan" | "convert" | "sfx" | "checksum" | "benchmark";
   title: string;
   state: "running" | "done" | "failed" | "cancelled";
   percent: number;
@@ -63,6 +122,8 @@ export interface JobEvent {
   errorKind: string | null;
   output: string | null;
   archive: string | null;
+  /** Report from scan, verify, checksum and benchmark jobs. */
+  result: unknown;
 }
 
 export interface CmdError {
@@ -82,7 +143,9 @@ export function errorText(e: unknown): string {
 
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
-  takeStartupFile: () => invoke<string | null>("take_startup_file"),
+  takeStartupRequest: () => invoke<ShellRequest | null>("take_startup_request"),
+  explorerMenuStatus: () => invoke<ExplorerMenu>("explorer_menu_status"),
+  setExplorerMenu: (enabled: boolean) => invoke<ExplorerMenu>("set_explorer_menu", { enabled }),
   getSettings: () => invoke<Settings>("get_settings"),
   saveSettings: (value: Settings) => invoke<Settings>("save_settings", { value }),
   forgetRecent: (path: string | null) => invoke<Settings>("forget_recent", { path }),
@@ -108,7 +171,22 @@ export const api = {
     password: string | null;
     encryptNames: boolean;
     volumeSize: number | null;
+    sfx?: boolean;
   }) => invoke<number>("start_create", { req }),
+  startRename: (archive: string, from: string, newName: string, password: string | null) =>
+    invoke<number>("start_rename", { archive, from, newName, password }),
+  startProtect: (archive: string, percent: number) => invoke<number>("start_protect", { archive, percent }),
+  startCheckRecovery: (archive: string) => invoke<number>("start_check_recovery", { archive }),
+  startRepair: (archive: string) => invoke<number>("start_repair", { archive }),
+  startScan: (path: string) => invoke<number>("start_scan", { path }),
+  startConvert: (archive: string, format: CreateFormat, level: Level, password: string | null, newPassword: string | null) =>
+    invoke<number>("start_convert", { archive, format, level, password, newPassword }),
+  startMakeSfx: (archive: string) => invoke<number>("start_make_sfx", { archive }),
+  startChecksum: (path: string) => invoke<number>("start_checksum", { path }),
+  startBenchmark: () => invoke<number>("start_benchmark"),
+  sfxAvailable: () => invoke<boolean>("sfx_available"),
+  previewFile: (archive: string, entry: string, size: number, password: string | null) =>
+    invoke<PreviewData>("preview_file", { archive, entry, size, password }),
   startAdd: (archive: string, sources: string[], inside: string, password: string | null) =>
     invoke<number>("start_add", { archive, sources, inside, password }),
   startDelete: (archive: string, items: string[], password: string | null) =>

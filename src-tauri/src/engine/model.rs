@@ -32,6 +32,10 @@ pub struct Listing {
     pub physical_size: u64,
     /// True when files can be added to or deleted from this archive in place.
     pub can_modify: bool,
+    /// Archive comment (ZIP and RAR), if any.
+    pub comment: Option<String>,
+    /// True when a `.rrec` recovery file sits next to the archive.
+    pub has_recovery: bool,
     pub entries: Vec<Entry>,
 }
 

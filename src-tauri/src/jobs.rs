@@ -32,6 +32,22 @@ pub struct JobEvent {
     pub output: Option<String>,
     /// Archive the job changed, so the UI can reload it.
     pub archive: Option<String>,
+    /// Extra data some jobs return (scan report, checksums, benchmark…).
+    pub result: Option<serde_json::Value>,
+}
+
+/// What a finished job hands back.
+#[derive(Default)]
+pub struct JobDone {
+    /// Overrides the job's output path when it is only known at the end.
+    pub output: Option<String>,
+    pub result: Option<serde_json::Value>,
+}
+
+impl From<()> for JobDone {
+    fn from(_: ()) -> Self {
+        JobDone::default()
+    }
 }
 
 impl Jobs {
@@ -55,9 +71,10 @@ pub struct JobSpec {
     pub archive: Option<String>,
 }
 
-pub fn spawn<F>(app: &AppHandle, spec: JobSpec, work: F) -> u64
+pub fn spawn<F, R>(app: &AppHandle, spec: JobSpec, work: F) -> u64
 where
-    F: FnOnce(&CancelToken, &mut dyn FnMut(Progress)) -> EngineResult<()> + Send + 'static,
+    F: FnOnce(&CancelToken, &mut dyn FnMut(Progress)) -> EngineResult<R> + Send + 'static,
+    R: Into<JobDone>,
 {
     let jobs = app.state::<Jobs>();
     let id = jobs.next.fetch_add(1, Ordering::SeqCst) + 1;
@@ -75,6 +92,7 @@ where
         error_kind: None,
         output: spec.output,
         archive: spec.archive,
+        result: None,
     };
     let _ = app.emit("job", &base);
 
@@ -97,9 +115,14 @@ where
         };
         let mut done = last;
         match result {
-            Ok(()) => {
+            Ok(r) => {
+                let r: JobDone = r.into();
                 done.state = "done".into();
                 done.percent = 100.0;
+                if r.output.is_some() {
+                    done.output = r.output;
+                }
+                done.result = r.result;
             }
             Err(EngineError::Cancelled) => done.state = "cancelled".into(),
             Err(e) => {
