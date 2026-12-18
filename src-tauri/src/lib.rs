@@ -3,14 +3,15 @@
 pub mod engine;
 mod jobs;
 mod settings;
+mod shell;
 
 use engine::model::*;
-use jobs::{JobSpec, Jobs};
+use jobs::{JobDone, JobSpec, Jobs};
 use serde::{Deserialize, Serialize};
 use settings::Settings;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 
 /// Error shape the UI receives: a kind it can branch on plus a readable message.
 #[derive(Debug, Serialize)]
@@ -37,7 +38,7 @@ type CmdResult<T> = Result<T, CmdError>;
 struct AppState {
     config_dir: PathBuf,
     settings: Mutex<Settings>,
-    startup_file: Mutex<Option<String>>,
+    startup: Mutex<Option<shell::Request>>,
 }
 
 fn file_name(p: &str) -> String {
@@ -85,10 +86,36 @@ async fn app_info(app: AppHandle) -> CmdResult<AppInfo> {
     .await
 }
 
-/// The archive Riddle-RAR was launched with (double-click or "Open with").
+/// What Riddle-RAR was launched to do (double-click, "Open with", or an
+/// Explorer menu item). Later launches arrive as `external-request` events.
 #[tauri::command]
-fn take_startup_file(state: State<AppState>) -> Option<String> {
-    state.startup_file.lock().expect("state poisoned").take()
+fn take_startup_request(state: State<AppState>) -> Option<shell::Request> {
+    state.startup.lock().expect("state poisoned").take()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExplorerMenu {
+    supported: bool,
+    installed: bool,
+}
+
+#[tauri::command]
+fn explorer_menu_status() -> ExplorerMenu {
+    ExplorerMenu { supported: shell::supported(), installed: shell::installed() }
+}
+
+#[tauri::command]
+fn set_explorer_menu(state: State<AppState>, enabled: bool) -> CmdResult<ExplorerMenu> {
+    if enabled {
+        shell::install()?;
+    } else {
+        shell::uninstall()?;
+    }
+    let mut s = state.settings.lock().expect("state poisoned");
+    s.explorer_menu = Some(enabled);
+    settings::save(&state.config_dir, &s)?;
+    Ok(explorer_menu_status())
 }
 
 #[tauri::command]
@@ -227,6 +254,8 @@ struct CreateRequestDto {
     #[serde(default)]
     encrypt_names: bool,
     volume_size: Option<u64>,
+    #[serde(default)]
+    sfx: bool,
 }
 
 #[tauri::command]
@@ -247,9 +276,199 @@ fn start_create(app: AppHandle, req: CreateRequestDto) -> u64 {
             password: pw(&req.password),
             encrypt_names: req.encrypt_names,
             volume_size: req.volume_size,
+            sfx: req.sfx,
         };
         engine::create(&r, cancel, progress)
     })
+}
+
+#[tauri::command]
+fn start_rename(app: AppHandle, archive: String, from: String, new_name: String, password: Option<String>) -> u64 {
+    let spec = JobSpec {
+        kind: "rename",
+        title: format!("Renaming {} to {new_name}", file_name(&from)),
+        output: None,
+        archive: Some(archive.clone()),
+    };
+    jobs::spawn(&app, spec, move |cancel, progress| {
+        let listing = engine::list(Path::new(&archive), pw(&password))?;
+        engine::rename_entry(Path::new(&archive), &listing.entries, &from, &new_name, pw(&password), cancel, &mut *progress)?;
+        engine::recovery::refresh(Path::new(&archive), cancel, progress)
+    })
+}
+
+#[tauri::command]
+fn start_protect(app: AppHandle, archive: String, percent: u32) -> u64 {
+    let spec = JobSpec {
+        kind: "protect",
+        title: format!("Adding recovery data to {}", file_name(&archive)),
+        output: None,
+        archive: Some(archive.clone()),
+    };
+    jobs::spawn(&app, spec, move |cancel, progress| {
+        let rec = engine::recovery::create(Path::new(&archive), percent, cancel, progress)?;
+        Ok(JobDone { output: Some(rec.to_string_lossy().to_string()), result: None })
+    })
+}
+
+#[tauri::command]
+fn start_check_recovery(app: AppHandle, archive: String) -> u64 {
+    let spec = JobSpec { kind: "verify", title: format!("Checking {} for damage", file_name(&archive)), output: None, archive: None };
+    jobs::spawn(&app, spec, move |cancel, progress| {
+        let health = engine::recovery::check(Path::new(&archive), cancel, progress)?;
+        Ok(JobDone { output: None, result: serde_json::to_value(health).ok() })
+    })
+}
+
+#[tauri::command]
+fn start_repair(app: AppHandle, archive: String) -> u64 {
+    let spec = JobSpec { kind: "repair", title: format!("Repairing {}", file_name(&archive)), output: None, archive: None };
+    jobs::spawn(&app, spec, move |cancel, progress| {
+        let fixed = engine::recovery::repair(Path::new(&archive), cancel, progress)?;
+        Ok(JobDone { output: Some(fixed.to_string_lossy().to_string()), result: None })
+    })
+}
+
+#[tauri::command]
+fn start_scan(app: AppHandle, path: String) -> u64 {
+    let spec = JobSpec { kind: "scan", title: format!("Scanning {} for viruses", file_name(&path)), output: None, archive: None };
+    jobs::spawn(&app, spec, move |cancel, progress| {
+        let report = engine::defender::scan(Path::new(&path), cancel, progress)?;
+        Ok(JobDone { output: None, result: serde_json::to_value(report).ok() })
+    })
+}
+
+#[tauri::command]
+fn start_convert(
+    app: AppHandle,
+    archive: String,
+    format: CreateFormat,
+    level: Level,
+    password: Option<String>,
+    new_password: Option<String>,
+) -> u64 {
+    let spec = JobSpec {
+        kind: "convert",
+        title: format!("Converting {} to {}", file_name(&archive), format.extension().to_uppercase()),
+        output: None,
+        archive: None,
+    };
+    jobs::spawn(&app, spec, move |cancel, progress| {
+        let out = engine::convert(Path::new(&archive), format, level, pw(&password), pw(&new_password), cancel, progress)?;
+        Ok(JobDone { output: Some(out.to_string_lossy().to_string()), result: None })
+    })
+}
+
+#[tauri::command]
+fn start_make_sfx(app: AppHandle, archive: String) -> u64 {
+    let spec = JobSpec { kind: "sfx", title: format!("Making {} self-extracting", file_name(&archive)), output: None, archive: None };
+    jobs::spawn(&app, spec, move |_cancel, _progress| {
+        let module = engine::sevenzip::sfx_module()?;
+        let exe = engine::make_sfx(Path::new(&archive), &module)?;
+        Ok(JobDone { output: Some(exe.to_string_lossy().to_string()), result: None })
+    })
+}
+
+#[tauri::command]
+fn start_checksum(app: AppHandle, path: String) -> u64 {
+    let spec = JobSpec { kind: "checksum", title: format!("Calculating checksums of {}", file_name(&path)), output: None, archive: None };
+    jobs::spawn(&app, spec, move |cancel, progress| {
+        let c = engine::checksum(Path::new(&path), cancel, progress)?;
+        Ok(JobDone { output: None, result: serde_json::to_value(c).ok() })
+    })
+}
+
+#[tauri::command]
+fn start_benchmark(app: AppHandle) -> u64 {
+    let spec = JobSpec { kind: "benchmark", title: "Running the 7-Zip benchmark".into(), output: None, archive: None };
+    jobs::spawn(&app, spec, move |cancel, progress| {
+        progress(Progress { percent: 10.0, current: Some("Measuring compression and decompression speed…".into()) });
+        let b = engine::sevenzip::benchmark(cancel)?;
+        Ok(JobDone { output: None, result: serde_json::to_value(b).ok() })
+    })
+}
+
+#[tauri::command]
+fn sfx_available() -> bool {
+    engine::sevenzip::sfx_module().is_ok()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PreviewData {
+    /// `image`, `text` or `none`.
+    kind: String,
+    data_url: Option<String>,
+    text: Option<String>,
+    truncated: bool,
+    note: Option<String>,
+}
+
+const PREVIEW_MAX: u64 = 40 * 1024 * 1024;
+const TEXT_MAX: usize = 256 * 1024;
+
+fn image_mime(name: &str) -> Option<&'static str> {
+    let ext = name.rsplit('.').next()?.to_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "ico" => "image/x-icon",
+        "avif" => "image/avif",
+        _ => return None,
+    })
+}
+
+fn base64(data: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = (b[0] as u32) << 16 | (b[1] as u32) << 8 | b[2] as u32;
+        out.push(T[(n >> 18) as usize & 63] as char);
+        out.push(T[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { T[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { T[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// Text is anything without NUL bytes that decodes as UTF-8 (or nearly so).
+fn looks_like_text(data: &[u8]) -> bool {
+    let sample = &data[..data.len().min(8192)];
+    !sample.contains(&0) && String::from_utf8_lossy(sample).chars().filter(|c| *c == '\u{FFFD}').count() < 8
+}
+
+/// Extracts one file to a temp folder and returns something to show in the
+/// preview pane: an image as a data URL, or the first 256 KB of text.
+#[tauri::command]
+async fn preview_file(archive: String, entry: String, size: u64, password: Option<String>) -> CmdResult<PreviewData> {
+    blocking(move || {
+        let none = |note: &str| PreviewData { kind: "none".into(), data_url: None, text: None, truncated: false, note: Some(note.into()) };
+        if size > PREVIEW_MAX {
+            return Ok(none("Too large to preview. Double-click to open it."));
+        }
+        let dest = temp_root().join(format!("preview-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dest);
+        let cancel = CancelToken::default();
+        let parent = entry.rfind('/').map(|i| entry[..i].to_string()).unwrap_or_default();
+        engine::extract(Path::new(&archive), &dest, std::slice::from_ref(&entry), &parent, pw(&password), Overwrite::Overwrite, &cancel, &mut |_| {})?;
+        let file = dest.join(file_name(&entry));
+        let data = std::fs::read(&file)?;
+        let _ = std::fs::remove_dir_all(&dest);
+        if let Some(mime) = image_mime(&entry) {
+            return Ok(PreviewData { kind: "image".into(), data_url: Some(format!("data:{mime};base64,{}", base64(&data))), text: None, truncated: false, note: None });
+        }
+        if looks_like_text(&data) {
+            let truncated = data.len() > TEXT_MAX;
+            let text = String::from_utf8_lossy(&data[..data.len().min(TEXT_MAX)]).to_string();
+            return Ok(PreviewData { kind: "text".into(), data_url: None, text: Some(text), truncated, note: None });
+        }
+        Ok(none("No preview for this kind of file. Double-click to open it."))
+    })
+    .await
 }
 
 #[tauri::command]
@@ -262,7 +481,8 @@ fn start_add(app: AppHandle, archive: String, sources: Vec<String>, inside: Stri
     };
     jobs::spawn(&app, spec, move |cancel, progress| {
         let sources: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
-        engine::add_to(Path::new(&archive), &sources, &inside, pw(&password), cancel, progress)
+        engine::add_to(Path::new(&archive), &sources, &inside, pw(&password), cancel, &mut *progress)?;
+        engine::recovery::refresh(Path::new(&archive), cancel, progress)
     })
 }
 
@@ -275,7 +495,8 @@ fn start_delete(app: AppHandle, archive: String, items: Vec<String>, password: O
         archive: Some(archive.clone()),
     };
     jobs::spawn(&app, spec, move |cancel, progress| {
-        engine::delete(Path::new(&archive), &items, pw(&password), cancel, progress)
+        engine::delete(Path::new(&archive), &items, pw(&password), cancel, &mut *progress)?;
+        engine::recovery::refresh(Path::new(&archive), cancel, progress)
     })
 }
 
@@ -357,16 +578,40 @@ fn clean_old_temp() {
     }
 }
 
-fn startup_file_from_args() -> Option<String> {
-    std::env::args()
-        .skip(1)
-        .filter(|a| !a.starts_with('-'))
-        .find(|a| Path::new(a).is_file())
+/// Keeps the Explorer menu pointing at this exe (it moves when updated).
+fn sync_explorer_menu(state: &AppState) {
+    if !shell::supported() {
+        return;
+    }
+    let mut s = state.settings.lock().expect("state poisoned");
+    match s.explorer_menu {
+        None => {
+            if shell::install().is_ok() {
+                s.explorer_menu = Some(true);
+                let _ = settings::save(&state.config_dir, &s);
+            }
+        }
+        Some(true) => {
+            let _ = shell::install();
+        }
+        Some(false) => {}
+    }
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        // Must be first: later launches (for example one per file selected in
+        // Explorer) hand their arguments to this window and exit.
+        .plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            if let Some(req) = shell::parse_args(argv) {
+                let _ = app.emit("external-request", req);
+            }
+            if let Some(w) = app.get_webview_window("main") {
+                let _ = w.unminimize();
+                let _ = w.set_focus();
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_drag::init())
@@ -381,9 +626,13 @@ pub fn run() {
             app.manage(AppState {
                 config_dir,
                 settings: Mutex::new(s),
-                startup_file: Mutex::new(startup_file_from_args()),
+                startup: Mutex::new(shell::parse_args(std::env::args())),
             });
-            std::thread::spawn(clean_old_temp);
+            let handle = app.handle().clone();
+            std::thread::spawn(move || {
+                clean_old_temp();
+                sync_explorer_menu(&handle.state::<AppState>());
+            });
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -393,7 +642,20 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             app_info,
-            take_startup_file,
+            take_startup_request,
+            explorer_menu_status,
+            set_explorer_menu,
+            start_rename,
+            start_protect,
+            start_check_recovery,
+            start_repair,
+            start_scan,
+            start_convert,
+            start_make_sfx,
+            start_checksum,
+            start_benchmark,
+            sfx_available,
+            preview_file,
             get_settings,
             save_settings,
             forget_recent,

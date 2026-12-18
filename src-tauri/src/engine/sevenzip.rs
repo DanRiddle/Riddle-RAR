@@ -163,6 +163,8 @@ pub fn parse_slt(text: &str) -> Listing {
         solid: false,
         physical_size: 0,
         can_modify: false,
+        comment: None,
+        has_recovery: false,
         entries: Vec::new(),
     };
     let mut in_entries = false;
@@ -208,6 +210,7 @@ pub fn parse_slt(text: &str) -> Listing {
                     "Method" if listing.method.is_none() && !v.is_empty() => listing.method = Some(v.to_string()),
                     "Solid" => listing.solid = v == "+",
                     "Physical Size" => listing.physical_size = v.parse().unwrap_or(0),
+                    "Comment" if !v.is_empty() => listing.comment = Some(v.to_string()),
                     _ => {}
                 }
             }
@@ -347,6 +350,8 @@ pub fn test(archive: &Path, password: Option<&str>, cancel: &CancelToken, on_pro
 }
 
 pub struct CreateArgs<'a> {
+    /// Make a self-extracting .exe (7z only, needs the 7z.sfx module).
+    pub sfx: bool,
     pub format: CreateFormat,
     pub level: Level,
     pub password: Option<&'a str>,
@@ -403,11 +408,102 @@ pub fn add(
     if let Some(v) = args.volume_size.filter(|v| *v > 0) {
         c.arg(format!("-v{v}b"));
     }
+    if args.sfx {
+        if args.format != CreateFormat::SevenZ {
+            return Err(EngineError::Unsupported("Self-extracting archives use the 7z format.".into()));
+        }
+        c.arg(format!("-sfx{}", sfx_module()?.display()));
+    }
     c.arg("--").arg(dest);
     for s in sources {
         c.arg(s);
     }
     run_with_progress(c, cancel, on_progress)
+}
+
+/// The 7-Zip GUI self-extractor module that sits next to 7z.exe.
+pub fn sfx_module() -> EngineResult<PathBuf> {
+    let dir = engine()?.parent().map(Path::to_path_buf).unwrap_or_default();
+    let p = dir.join("7z.sfx");
+    if p.is_file() {
+        Ok(p)
+    } else {
+        Err(EngineError::Unsupported(
+            "Self-extracting archives need the Windows 7z.sfx module, which isn't installed.".into(),
+        ))
+    }
+}
+
+/// Renames entries. `pairs` are (old path, new path) inside the archive; a
+/// folder rename must list every entry below it too.
+pub fn rename(archive: &Path, pairs: &[(String, String)], password: Option<&str>, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
+    let mut c = job_command("rn")?;
+    if let Some(p) = password_arg(password) {
+        c.arg(p);
+    }
+    c.arg("--").arg(archive);
+    for (from, to) in pairs {
+        c.arg(from).arg(to);
+    }
+    run_with_progress(c, cancel, on_progress)
+}
+
+#[derive(Debug, Clone, serde::Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Benchmark {
+    /// Overall rating in MIPS (higher is faster).
+    pub rating_mips: Option<u64>,
+    pub compress_mips: Option<u64>,
+    pub decompress_mips: Option<u64>,
+    pub threads: Option<u32>,
+    pub cpu: Option<String>,
+    pub raw: String,
+}
+
+/// Runs the 7-Zip LZMA benchmark (one pass, all threads).
+pub fn benchmark(cancel: &CancelToken) -> EngineResult<Benchmark> {
+    let mut c = base_command()?;
+    c.args(["b", "1", "-sccUTF-8"]).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = c.spawn()?;
+    let mut out = child.stdout.take().expect("piped");
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = out.read_to_string(&mut s);
+        s
+    });
+    cancel.attach(child);
+    let status = cancel.wait()?;
+    let text = reader.join().unwrap_or_default();
+    if cancel.is_cancelled() {
+        return Err(EngineError::Cancelled);
+    }
+    if !status.success() {
+        return Err(classify_failure(status.code(), &text));
+    }
+    Ok(parse_benchmark(&text))
+}
+
+pub fn parse_benchmark(text: &str) -> Benchmark {
+    let nums = |line: &str| -> Vec<u64> { line.split_whitespace().filter_map(|t| t.parse().ok()).collect() };
+    let mut b = Benchmark { rating_mips: None, compress_mips: None, decompress_mips: None, threads: None, cpu: None, raw: String::new() };
+    for line in text.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("Avr:") {
+            // Avr:  usage  R/U  rating  |  usage  R/U  rating
+            if let Some((c, d)) = rest.split_once('|') {
+                b.compress_mips = nums(c).last().copied();
+                b.decompress_mips = nums(d).last().copied();
+            }
+        } else if let Some(rest) = t.strip_prefix("Tot:") {
+            b.rating_mips = nums(rest).last().copied();
+        } else if t.contains("Threads:") {
+            b.threads = t.split("Threads:").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|n| n.parse().ok());
+        } else if b.cpu.is_none() && !t.is_empty() && !t.starts_with("7-Zip") && t.contains('(') && t.contains(')') && !t.contains(':') {
+            b.cpu = Some(t.to_string());
+        }
+    }
+    b.raw = text.lines().rev().take(8).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+    b
 }
 
 pub fn delete(archive: &Path, items: &[String], password: Option<&str>, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
@@ -448,6 +544,15 @@ mod tests {
         assert!(l.entries[1].encrypted);
         assert_eq!(l.entries[1].modified.as_deref(), Some("2026-12-17 14:44:48"));
         assert!(l.can_modify);
+    }
+
+    #[test]
+    fn parses_benchmark_summary() {
+        let text = "7-Zip (z) 26.01 (x64)\n\n Intel(R) Core(TM) i7 (906EA)\n1T CPU Freq (MHz): 3900\n\nRAM size: 16000 MB,  # CPU hardware threads:  12\nRAM usage: 2647 MB,  # Benchmark threads:     12\n\nAvr:  1035   4500  46500  |  1100   3900  42900\nTot:  1067   4200  44700\n";
+        let b = parse_benchmark(text);
+        assert_eq!(b.compress_mips, Some(46500));
+        assert_eq!(b.decompress_mips, Some(42900));
+        assert_eq!(b.rating_mips, Some(44700));
     }
 
     #[test]

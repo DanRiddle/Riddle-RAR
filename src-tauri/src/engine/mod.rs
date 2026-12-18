@@ -1,7 +1,9 @@
 //! Archive engine facade. The UI only talks to this module; it decides which
 //! backend handles a file, so a backend can be replaced without touching the UI.
 
+pub mod defender;
 pub mod model;
+pub mod recovery;
 pub mod sevenzip;
 pub mod tarball;
 
@@ -9,11 +11,13 @@ use model::*;
 use std::path::{Path, PathBuf};
 
 pub fn list(archive: &Path, password: Option<&str>) -> EngineResult<Listing> {
-    if tarball::detect(archive).is_some() {
-        tarball::list(archive)
+    let mut listing = if tarball::detect(archive).is_some() {
+        tarball::list(archive)?
     } else {
-        sevenzip::list(archive, password)
-    }
+        sevenzip::list(archive, password)?
+    };
+    listing.has_recovery = recovery::record_path(archive).is_file();
+    Ok(listing)
 }
 
 /// Extracts `items` (or everything) into `dest`.
@@ -136,6 +140,7 @@ pub struct CreateRequest<'a> {
     pub password: Option<&'a str>,
     pub encrypt_names: bool,
     pub volume_size: Option<u64>,
+    pub sfx: bool,
 }
 
 pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
@@ -148,6 +153,8 @@ pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn
     if req.dest.exists() {
         std::fs::remove_file(req.dest)?;
     }
+    // A recovery file next to a replaced archive belongs to the old one.
+    recovery::discard(req.dest);
     if let Some(codec) = tarball::Codec::from_format(req.format) {
         if req.password.is_some_and(|p| !p.is_empty()) {
             return Err(EngineError::Unsupported(
@@ -158,6 +165,7 @@ pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn
     }
     let (cwd, names) = relative_sources(req.sources);
     let args = sevenzip::CreateArgs {
+        sfx: req.sfx,
         format: req.format,
         level: req.level,
         password: req.password,
@@ -211,7 +219,7 @@ pub fn add_to(
     on_progress: ProgressFn,
 ) -> EngineResult<()> {
     let format = format_of(archive)?;
-    let args = sevenzip::CreateArgs { format, level: Level::Balanced, password, encrypt_names: false, volume_size: None };
+    let args = sevenzip::CreateArgs { sfx: false, format, level: Level::Balanced, password, encrypt_names: false, volume_size: None };
     let inside = clean_path(inside);
     if inside.is_empty() {
         let (cwd, names) = relative_sources(sources);
@@ -255,6 +263,163 @@ fn link_or_copy(src: &Path, dst: &Path) -> EngineResult<()> {
 pub fn delete(archive: &Path, items: &[String], password: Option<&str>, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
     format_of(archive)?;
     sevenzip::delete(archive, items, password, cancel, on_progress)
+}
+
+/// Renames one entry (file or folder) inside a 7z, ZIP or TAR archive.
+/// Returns an error if the new name is taken.
+pub fn rename_entry(
+    archive: &Path,
+    listing: &[Entry],
+    from: &str,
+    new_name: &str,
+    password: Option<&str>,
+    cancel: &CancelToken,
+    on_progress: ProgressFn,
+) -> EngineResult<()> {
+    format_of(archive)?;
+    let from = clean_path(from);
+    if new_name.is_empty() || new_name.contains('/') || new_name.contains('\\') {
+        return Err(EngineError::Failed("A name can't be empty or contain slashes.".into()));
+    }
+    let parent = match from.rfind('/') {
+        Some(i) => &from[..i + 1],
+        None => "",
+    };
+    let to = format!("{parent}{new_name}");
+    if listing.iter().any(|e| e.path == to) {
+        return Err(EngineError::Failed(format!("Something named \"{new_name}\" already exists here.")));
+    }
+    let prefix = format!("{from}/");
+    let pairs: Vec<(String, String)> = listing
+        .iter()
+        .filter(|e| e.path == from || e.path.starts_with(&prefix))
+        .map(|e| (e.path.clone(), format!("{to}{}", &e.path[from.len()..])))
+        .collect();
+    if pairs.is_empty() {
+        return Err(EngineError::Failed("That item is no longer in the archive.".into()));
+    }
+    sevenzip::rename(archive, &pairs, password, cancel, on_progress)
+}
+
+/// Re-packs an archive in another format, for example RAR to 7z or ZIP.
+/// Returns the new archive's path (never overwrites an existing file).
+#[allow(clippy::too_many_arguments)]
+pub fn convert(
+    archive: &Path,
+    format: CreateFormat,
+    level: Level,
+    password: Option<&str>,
+    new_password: Option<&str>,
+    cancel: &CancelToken,
+    on_progress: ProgressFn,
+) -> EngineResult<PathBuf> {
+    let parent = archive.parent().map(Path::to_path_buf).unwrap_or_default();
+    let stem = archive_stem(archive);
+    let mut dest = parent.join(format!("{stem}.{}", format.extension()));
+    let mut n = 2;
+    while dest.exists() {
+        dest = parent.join(format!("{stem} ({n}).{}", format.extension()));
+        n += 1;
+    }
+    let tmp = unique_dir(&std::env::temp_dir(), "riddlerar-convert");
+    let result = (|| {
+        extract_raw(archive, &tmp, &[], password, Overwrite::Overwrite, cancel, &mut |p: Progress| {
+            on_progress(Progress { percent: p.percent * 0.5, current: p.current })
+        })?;
+        let mut sources: Vec<PathBuf> = std::fs::read_dir(&tmp)?.filter_map(Result::ok).map(|e| e.path()).collect();
+        sources.sort();
+        if sources.is_empty() {
+            return Err(EngineError::Failed("The archive is empty, so there is nothing to convert.".into()));
+        }
+        let req = CreateRequest {
+            dest: &dest,
+            sources: &sources,
+            format,
+            level,
+            password: new_password,
+            encrypt_names: new_password.is_some() && format == CreateFormat::SevenZ,
+            volume_size: None,
+            sfx: false,
+        };
+        create(&req, cancel, &mut |p: Progress| on_progress(Progress { percent: 50.0 + p.percent * 0.5, current: p.current }))
+    })();
+    let _ = std::fs::remove_dir_all(&tmp);
+    result.map(|()| dest)
+}
+
+/// Turns an existing 7z archive into a self-extracting .exe by putting the
+/// 7-Zip SFX module in front of it (this is exactly what an SFX file is).
+pub fn make_sfx(archive: &Path, module: &Path) -> EngineResult<PathBuf> {
+    let name = archive.to_string_lossy().to_lowercase();
+    if !name.ends_with(".7z") {
+        return Err(EngineError::Unsupported(
+            "Only 7z archives can become self-extracting. Convert it to 7z first.".into(),
+        ));
+    }
+    let parent = archive.parent().map(Path::to_path_buf).unwrap_or_default();
+    let stem = archive_stem(archive);
+    let mut dest = parent.join(format!("{stem}.exe"));
+    let mut n = 2;
+    while dest.exists() {
+        dest = parent.join(format!("{stem} ({n}).exe"));
+        n += 1;
+    }
+    let tmp = dest.with_extension("exe.partial");
+    let result = (|| -> EngineResult<()> {
+        let mut out = std::io::BufWriter::new(std::fs::File::create(&tmp)?);
+        std::io::copy(&mut std::fs::File::open(module)?, &mut out)?;
+        std::io::copy(&mut std::fs::File::open(archive)?, &mut out)?;
+        std::io::Write::flush(&mut out)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => {
+            std::fs::rename(&tmp, &dest)?;
+            Ok(dest)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmp);
+            Err(e)
+        }
+    }
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Checksums {
+    pub path: String,
+    pub size: u64,
+    pub crc32: String,
+    pub sha256: String,
+}
+
+/// CRC32 and SHA-256 of a file on disk, read once.
+pub fn checksum(path: &Path, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<Checksums> {
+    use sha2::Digest;
+    use std::io::Read;
+    let mut f = std::fs::File::open(path)?;
+    let size = f.metadata()?.len();
+    let mut crc = crc32fast::Hasher::new();
+    let mut sha = sha2::Sha256::new();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut done = 0u64;
+    loop {
+        cancel.check()?;
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        crc.update(&buf[..n]);
+        sha.update(&buf[..n]);
+        done += n as u64;
+        on_progress(Progress { percent: done as f32 / size.max(1) as f32 * 100.0, current: None });
+    }
+    Ok(Checksums {
+        path: path.to_string_lossy().to_string(),
+        size,
+        crc32: format!("{:08X}", crc.finalize()),
+        sha256: sha.finalize().iter().map(|b| format!("{b:02x}")).collect(),
+    })
 }
 
 /// Folder WinRAR-style "Extract to <name>\" would use, but smarter: when the
@@ -328,6 +493,7 @@ mod tests {
                 password,
                 encrypt_names: true,
                 volume_size: None,
+                sfx: false,
             };
             let mut last = 0.0;
             create(&req, &cancel, &mut |p| last = p.percent).unwrap();
@@ -358,6 +524,47 @@ mod tests {
             let l = list(&arc, password).unwrap();
             assert!(!l.entries.iter().any(|e| e.path == "docs/sub/new.txt"));
             test(&arc, password, &cancel, &mut |_| {}).unwrap();
+
+            // Rename a folder (with its contents), then a file.
+            let l = list(&arc, password).unwrap();
+            rename_entry(&arc, &l.entries, "docs/sub", "renamed", password, &cancel, &mut |_| {}).unwrap();
+            let l = list(&arc, password).unwrap();
+            assert!(l.entries.iter().any(|e| e.path == "docs/renamed/b.txt"), "{ext}");
+            assert!(!l.entries.iter().any(|e| e.path.starts_with("docs/sub")));
+            assert!(rename_entry(&arc, &l.entries, "top.txt", "docs", password, &cancel, &mut |_| {}).is_err());
         }
+
+        // Convert the zip to tar.zst and to 7z with a new password.
+        let zip = dir.path().join("t.zip");
+        let out = convert(&zip, CreateFormat::TarZst, Level::Fast, Some("pw"), None, &cancel, &mut |_| {}).unwrap();
+        assert!(out.to_string_lossy().ends_with("t.tar.zst"));
+        let l = list(&out, None).unwrap();
+        assert!(l.entries.iter().any(|e| e.path == "docs/renamed/b.txt"));
+        let out7 = convert(&zip, CreateFormat::SevenZ, Level::Fast, Some("pw"), Some("new"), &cancel, &mut |_| {}).unwrap();
+        assert!(list(&out7, None).is_err());
+        assert!(list(&out7, Some("new")).is_ok());
+    }
+
+    #[test]
+    fn sfx_is_module_plus_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let module = dir.path().join("7z.sfx");
+        std::fs::write(&module, b"MZ-module").unwrap();
+        let arc = dir.path().join("pack.7z");
+        std::fs::write(&arc, b"7z-bytes").unwrap();
+        let exe = make_sfx(&arc, &module).unwrap();
+        assert_eq!(exe.file_name().unwrap(), "pack.exe");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"MZ-module7z-bytes");
+        assert!(make_sfx(&dir.path().join("x.zip"), &module).is_err());
+    }
+
+    #[test]
+    fn checksums_match_known_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("abc.txt");
+        std::fs::write(&f, b"abc").unwrap();
+        let c = checksum(&f, &CancelToken::default(), &mut |_| {}).unwrap();
+        assert_eq!(c.crc32, "352441C2");
+        assert_eq!(c.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
     }
 }

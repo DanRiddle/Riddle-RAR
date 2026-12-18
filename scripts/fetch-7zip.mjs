@@ -3,7 +3,7 @@
 //
 //   npm run fetch-7zip
 //
-// Windows: 7z.exe + 7z.dll + License.txt (taken from the official installer)
+// Windows: 7z.exe + 7z.dll + 7z.sfx + License.txt (taken from the official installer)
 // Linux:   7zz (for development and tests)
 
 import { createHash } from "node:crypto";
@@ -57,13 +57,14 @@ function findSevenZip() {
 
 try {
   if (process.platform === "win32") {
-    if (existsSync(join(binDir, "7z.exe")) && existsSync(join(binDir, "7z.dll")) && !process.argv.includes("--force")) {
+    const have = ["7z.exe", "7z.dll", "7z.sfx"].every((f) => existsSync(join(binDir, f)));
+    if (have && !process.argv.includes("--force")) {
       console.log("7-Zip is already in src-tauri/bin (use --force to refresh).");
     } else {
       const installer = await download(FILES.installer);
       // The installer is a 7z self-extractor; unpack only what Riddle-RAR needs.
       const extractor = findSevenZip() ?? (await download(FILES.reducer));
-      execFileSync(extractor, ["x", "-y", `-o${binDir}`, installer, "7z.exe", "7z.dll", "License.txt"], { stdio: "inherit" });
+      execFileSync(extractor, ["x", "-y", `-o${binDir}`, installer, "7z.exe", "7z.dll", "7z.sfx", "License.txt"], { stdio: "inherit" });
       console.log(`7-Zip ${VERSION} ready in ${binDir}`);
     }
   } else if (process.platform === "linux") {

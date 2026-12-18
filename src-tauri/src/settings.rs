@@ -19,6 +19,10 @@ pub struct Settings {
     pub open_folder_after_extract: bool,
     pub confirm_delete: bool,
     pub show_ratio: bool,
+    /// Explorer right-click menu: `None` until first run decides (on by default).
+    pub explorer_menu: Option<bool>,
+    pub show_preview: bool,
+    pub recovery_percent: u32,
 }
 
 impl Default for Settings {
@@ -32,6 +36,9 @@ impl Default for Settings {
             open_folder_after_extract: true,
             confirm_delete: true,
             show_ratio: true,
+            explorer_menu: None,
+            show_preview: true,
+            recovery_percent: 5,
         }
     }
 }

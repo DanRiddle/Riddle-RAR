@@ -17,6 +17,7 @@
         <button class="tbtn" id="btn-add" title="Add files to this archive" disabled></button>
         <button class="tbtn" id="btn-test" title="Check the archive for errors" disabled></button>
         <button class="tbtn" id="btn-delete" title="Delete selected files from the archive (Del)" disabled></button>
+        <button class="tbtn" id="btn-tools" title="Tools: info, virus scan, protect, repair, convert, SFX, checksums, benchmark" aria-haspopup="menu"></button>
         <div class="spacer"></div>
         <label class="search" id="search-box" title="Search in this archive (Ctrl+F)">
           <span id="search-icon"></span>
@@ -55,6 +56,7 @@
           </nav>
           <div class="list" id="list" role="grid" aria-label="Files"></div>
         </div>
+        <aside class="pane-preview" id="preview" aria-label="Preview" hidden></aside>
       </section>
 
       <div class="jobs" id="jobs" aria-live="polite"></div>

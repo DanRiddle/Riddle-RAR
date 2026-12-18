@@ -1,6 +1,6 @@
 [package]
 name = "riddle-rar"
-version = "1.0.0"
+version = "2.0.0"
 description = "Riddle-RAR: a free, open-source, modern archive manager"
 authors = ["Dan Riddle (Riddle Coding)"]
 license = "MIT"
@@ -30,6 +30,13 @@ zstd = { version = "0.13", features = ["zstdmt"] }
 walkdir = "2"
 filetime = "0.2"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+tauri-plugin-single-instance = "2"
+reed-solomon-erasure = "6"
+sha2 = "0.10"
+crc32fast = "1"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.55"
 
 [dev-dependencies]
 tempfile = "3"

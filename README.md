@@ -23,6 +23,25 @@ Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 - **Themes:** Dark, Light, Riddle Gold, Midnight Blue, Follow Windows, plus your own.
 - No nag screens, no ads, no telemetry.
 
+### New in 2.0
+
+![Preview pane and recovery data](docs/screenshots/preview.png)
+
+- **Explorer right-click menu:** right-click files or folders for *Add to archive…*, *Compress to ZIP*,
+  *Compress to 7z* and *Scan with Microsoft Defender*; right-click an archive for *Extract here (smart)*,
+  *Extract to its own folder* and *Extract files…*. Select many files and they go into one archive.
+  On Windows 11 the menu is under *Show more options*. Turn it off in Settings.
+- **Virus scan** with the Microsoft Defender already in Windows (Tools > Scan for viruses). Nothing is
+  deleted or moved; you see what Defender found.
+- **Protect and repair:** Tools > Protect saves Reed-Solomon recovery data next to the archive
+  (`archive.7z.rrec`, 1-20% of its size). If the archive gets damaged, Tools > Check and repair rebuilds
+  it from that data, then checks the result against the original SHA-256.
+- **Self-extracting archives (SFX):** make a 7z that unpacks itself as an `.exe`, from the Create dialog
+  or Tools > Make self-extracting.
+- **Preview pane (F3):** see images and text files without extracting them, plus size, CRC and dates.
+- **More tools:** rename files and folders inside an archive (F2), convert between formats (RAR to 7z or ZIP too),
+  archive info and comments (Ctrl+I), CRC32 and SHA-256 checksums, and a compression benchmark.
+
 | Riddle Gold | Light | Midnight Blue |
 | --- | --- | --- |
 | ![Riddle Gold](docs/screenshots/riddle-gold.png) | ![Light](docs/screenshots/light.png) | ![Midnight Blue](docs/screenshots/midnight.png) |
@@ -46,6 +65,9 @@ Download the latest `Riddle-RAR_x.y.z_x64-setup.exe` (or the `.msi`) from
 | Ctrl+A | Select all |
 | F5 | Reload the archive |
 | Ctrl+W | Close the archive |
+| F2 | Rename the selected file or folder |
+| F3 | Show or hide the preview pane |
+| Ctrl+I | Archive info |
 
 ## Make your own theme
 
@@ -63,10 +85,15 @@ Riddle-RAR is a [Tauri 2](https://tauri.app) app: a Rust core with a TypeScript 
   `tarball.rs` reads and writes compressed TAR files natively (multi-threaded xz and zstd)
   so you see the real file list instead of a nested `.tar`.
 - `src-tauri/src/jobs.rs` runs every long task on its own thread and streams progress to the UI.
-- `src/` is the UI: `browser.ts` (virtualised file list and tree), `dialogs.ts`, `jobs.ts`, `themes.ts`.
+- `src-tauri/src/engine/recovery.rs` makes and uses the `.rrec` recovery files (Reed-Solomon over
+  interleaved blocks, with a hash per block to find the damage).
+- `src-tauri/src/engine/defender.rs` runs Windows Defender's `MpCmdRun.exe`; `src-tauri/src/shell.rs`
+  writes the Explorer menu under `HKEY_CURRENT_USER` (no admin rights).
+- `src/` is the UI: `browser.ts` (virtualised file list and tree), `dialogs.ts`, `tools.ts`, `jobs.ts`, `themes.ts`.
 
 Riddle-RAR is built from scratch. It does not contain or reverse engineer any WinRAR code,
-and it cannot create `.rar` files (only RARLAB may). It opens them through 7-Zip.
+and it cannot create `.rar` files (only RARLAB may). It opens them through 7-Zip. Its recovery
+data is its own format (`.rrec`), not WinRAR's recovery record.
 
 ## Build from source
 
