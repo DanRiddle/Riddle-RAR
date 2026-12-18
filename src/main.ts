@@ -25,8 +25,9 @@ import { ArchiveModel, FileList, FolderTree, parentOf } from "./browser";
 import { aboutDialog, askPassword, choose, confirm, createDialog, extractDialog, PORTFOLIO_URL, settingsDialog } from "./dialogs";
 import { fileIcon, ui } from "./icons";
 import { JobPanel } from "./jobs";
+import { updateApp, type UpdateHooks } from "./updater";
 import { archiveInfoDialog, benchmarkDialog, checksumDialog, convertDialog, healthDialog, protectDialog, renameDialog, scanDialog } from "./tools";
-import { applyTheme, BUILTIN_THEMES, customThemes, loadCustomThemes } from "./themes";
+import { applyTheme, loadCustomThemes } from "./themes";
 import { $, baseName, debounce, dirName, formatSize, h, plural } from "./util";
 import appIcon from "./assets/app-icon.png";
 
@@ -62,7 +63,7 @@ const list = new FileList(listEl, {
   dragOut: (items) => void dragOut(items),
 });
 const tree = new FolderTree($("#tree"), (dir) => navigate(dir));
-new JobPanel($("#jobs"), (ev) => void jobFinished(ev), (p) => void openArchive(p));
+const jobPanel = new JobPanel($("#jobs"), (ev) => void jobFinished(ev), (p) => void openArchive(p));
 const searchInput = $("#search") as HTMLInputElement;
 
 function toolbarButton(id: string, icon: string, label: string, onClick: () => void): void {
@@ -85,9 +86,8 @@ toolbarButton("#btn-add", ui.add, "Add", () => void addFlow());
 toolbarButton("#btn-test", ui.test, "Test", () => void testFlow());
 toolbarButton("#btn-delete", ui.trash, "Delete", () => void deleteFlow(list.selected()));
 toolbarButton("#btn-tools", ui.tools, "Tools", () => showToolsMenu($("#btn-tools")));
-iconButton("#btn-theme", ui.theme, () => showThemeMenu($("#btn-theme")));
 iconButton("#btn-settings", ui.settings, () => void openSettings());
-iconButton("#btn-about", ui.info, () => aboutDialog(info));
+iconButton("#btn-about", ui.info, () => aboutDialog(info, () => void updateApp(updateHooks, true)));
 iconButton("#btn-up", ui.up, () => goUp());
 $("#search-icon").innerHTML = ui.search;
 $("#drop-icon").innerHTML = ui.extract;
@@ -103,13 +103,22 @@ $("#status-link").addEventListener("click", () => void openUrl(PORTFOLIO_URL));
 
 // ------------------------------------------------------------ toasts
 
-function toast(message: string, kind: "ok" | "error" | "info" = "info", ms = 5000): void {
+function toast(message: string, kind: "ok" | "error" | "info" = "info", ms = 5000, action?: { label: string; run: () => void }): void {
   const close = h("button", { class: "iconbtn", "aria-label": "Dismiss" });
   close.innerHTML = ui.close;
-  const t = h("div", { class: `toast ${kind}`, role: kind === "error" ? "alert" : "status" }, h("div", { class: "msg" }, message), close);
+  const msg = h("div", { class: "msg" }, message);
+  if (action) {
+    const b = h("button", { class: "btn small primary", type: "button", style: "margin-top:8px" }, action.label);
+    b.addEventListener("click", () => {
+      t.remove();
+      action.run();
+    });
+    msg.append(h("div", {}, b));
+  }
+  const t = h("div", { class: `toast ${kind}`, role: kind === "error" ? "alert" : "status" }, msg, close);
   close.addEventListener("click", () => t.remove());
   $("#toasts").append(t);
-  window.setTimeout(() => t.remove(), kind === "error" ? ms * 2 : ms);
+  if (ms > 0) window.setTimeout(() => t.remove(), kind === "error" ? ms * 2 : ms);
 }
 
 /** Opens a file or folder with the system's default app, reporting failures. */
@@ -618,28 +627,6 @@ function showContextMenu(ev: MouseEvent, items: Entry[]): void {
   menu(ev.clientX, ev.clientY, entries);
 }
 
-async function setTheme(id: string): Promise<void> {
-  applyTheme(id);
-  settings = await api.saveSettings({ ...settings, theme: id });
-}
-
-async function showThemeMenu(anchor: HTMLElement): Promise<void> {
-  await loadCustomThemes();
-  const r = anchor.getBoundingClientRect();
-  const items: MenuItem[] = BUILTIN_THEMES.map((t) => ({
-    label: t.name,
-    swatch: t.swatch[2],
-    on: settings.theme === t.id,
-    run: () => void setTheme(t.id),
-  }));
-  const custom = customThemes();
-  if (custom.length) {
-    items.push("sep", ...custom.map((t) => ({ label: t.name, icon: ui.theme, on: settings.theme === t.id, run: () => void setTheme(t.id) })));
-  }
-  items.push("sep", { label: "More theme options…", icon: ui.settings, run: () => void openSettings() });
-  menu(r.right - 220, r.bottom + 6, items);
-}
-
 async function openSettings(): Promise<void> {
   await settingsDialog(settings, info, (s) => {
     void api.saveSettings(s).then((saved) => (settings = saved));
@@ -943,6 +930,15 @@ async function extractNextTo(archive: string, smart: boolean): Promise<void> {
   if (settings.openFolderAfterExtract) openWhenDone.add(id);
 }
 
+// ------------------------------------------------------------ updates
+
+const updateHooks: UpdateHooks = {
+  busy: () => model !== null || jobPanel.runningCount() > 0 || document.querySelector(".modal-back") !== null,
+  offer: (version, install) =>
+    toast(`Riddle-RAR ${version} is ready to install.`, "info", 0, { label: "Restart and update", run: install }),
+  notify: (message, kind) => toast(message, kind, kind === "info" ? 8000 : 5000),
+};
+
 // ------------------------------------------------------------ start screen
 
 function renderRecent(): void {
@@ -1011,6 +1007,9 @@ async function boot(): Promise<void> {
   void listen<ShellRequest>("external-request", (e) => queueRequest(e.payload));
   const startup = await api.takeStartupRequest();
   if (startup) queueRequest(startup);
+  // Give an Explorer action a moment to open its archive or start its job, so
+  // the update never cuts it off; it is offered as a button instead.
+  if (settings.autoUpdate && !import.meta.env.DEV) window.setTimeout(() => void updateApp(updateHooks), startup ? 4000 : 1500);
 }
 
 void boot();

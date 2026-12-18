@@ -17,6 +17,8 @@
     { "identifier": "opener:allow-open-path", "allow": [{ "path": "**" }] },
     "opener:allow-reveal-item-in-dir",
     { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://riddlecoding.com*" }, { "url": "https://github.com/DanRiddle/*" }, { "url": "https://ko-fi.com/*" }] },
-    "drag:default"
+    "drag:default",
+    "updater:default",
+    "process:allow-restart"
   ]
 }

@@ -43,6 +43,7 @@ export interface Settings {
   explorerMenu: boolean | null;
   showPreview: boolean;
   recoveryPercent: number;
+  autoUpdate: boolean;
 }
 
 /** What Riddle-RAR was started to do, from a double-click or the Explorer menu. */
