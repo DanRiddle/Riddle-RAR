@@ -260,20 +260,35 @@ fn create_split(
     // smoother progress bar.
     let work_first = plan.other_bytes as f32 * 4.0;
     let first_share = if plan.other_files == 0 { 0.0 } else { work_first / (work_first + plan.stored_bytes as f32) };
-    if plan.other_files > 0 {
-        let mut progress = |p: Progress| on_progress(Progress { percent: p.percent * first_share, current: p.current });
-        sevenzip::add_with(dest, cwd, names, args, &content::exclude_switches(), cancel, &mut progress)?;
-    }
-    cancel.check()?;
+    // Both passes name the stored files exactly, one path per line. Wildcards
+    // such as "*.zip" would also match a folder called "old backup.zip" and
+    // silently leave out everything inside it.
     let list = unique_dir(&std::env::temp_dir(), "riddlerar-list").with_extension("txt");
     std::fs::write(&list, plan.stored.join("\n"))?;
-    let stored = sevenzip::CreateArgs { level: Level::Store, ..*args };
-    let mut progress = |p: Progress| {
-        on_progress(Progress { percent: first_share * 100.0 + p.percent * (1.0 - first_share), current: p.current })
-    };
-    let r = sevenzip::add_list(dest, cwd, &list, &stored, cancel, &mut progress);
+    let r = (|| {
+        if plan.other_files > 0 {
+            let mut progress = |p: Progress| on_progress(Progress { percent: p.percent * first_share, current: p.current });
+            let exclude = ["-scsUTF-8".to_string(), format!("-x@{}", list.display())];
+            sevenzip::add_with(dest, cwd, names, args, &exclude, cancel, &mut progress)?;
+        }
+        cancel.check()?;
+        let stored = sevenzip::CreateArgs { level: Level::Store, ..*args };
+        let mut progress = |p: Progress| {
+            on_progress(Progress { percent: first_share * 100.0 + p.percent * (1.0 - first_share), current: p.current })
+        };
+        sevenzip::add_list(dest, cwd, &list, &stored, cancel, &mut progress)
+    })();
     let _ = std::fs::remove_file(&list);
-    r
+    r?;
+    // Never report success for an archive that is missing files.
+    let expected = plan.other_files + plan.stored.len() as u64;
+    let got = sevenzip::list(dest, args.password)?.entries.iter().filter(|e| !e.is_dir).count() as u64;
+    if got != expected {
+        return Err(EngineError::Failed(format!(
+            "The archive has {got} files but {expected} were selected, so it was not kept. Check that every file can be read (none open in another program) and try again."
+        )));
+    }
+    Ok(())
 }
 
 /// Sources that share a parent folder are passed by name from that folder, so
@@ -630,6 +645,10 @@ mod tests {
             .collect();
         std::fs::write(src.join("sub/Clip.MP4"), &noise).unwrap();
         std::fs::write(src.join("notes.txt"), "hello ".repeat(10_000)).unwrap();
+        // A folder named like an archive must not be skipped with its contents.
+        std::fs::create_dir_all(src.join("old backup.zip/inner")).unwrap();
+        std::fs::write(src.join("old backup.zip/inner/readme.txt"), "keep me").unwrap();
+        std::fs::write(src.join("app.ts"), "export const x = 1;\n".repeat(500)).unwrap();
         let cancel = CancelToken::default();
         for (format, ext) in [(CreateFormat::SevenZ, "7z"), (CreateFormat::Zip, "zip")] {
             let arc = dir.path().join(format!("v.{ext}"));
@@ -651,6 +670,8 @@ mod tests {
             let get = |p: &str| listing.entries.iter().find(|e| e.path == p).unwrap_or_else(|| panic!("{p} missing in {ext}"));
             let clip = get("Vids/sub/Clip.MP4");
             let notes = get("Vids/notes.txt");
+            get("Vids/old backup.zip/inner/readme.txt");
+            get("Vids/app.ts");
             let m = |e: &Entry| e.method.clone().unwrap_or_default();
             assert!(m(clip).contains("Copy") || m(clip).contains("Store"), "{ext}: clip method {}", m(clip));
             assert!(!m(notes).contains("Copy") && !m(notes).contains("Store"), "{ext}: notes method {}", m(notes));

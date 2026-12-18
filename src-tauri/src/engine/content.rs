@@ -8,7 +8,8 @@ use std::path::Path;
 /// Extensions whose data is already compressed.
 const COMPRESSED: &[&str] = &[
     // video
-    "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "ts", "m2ts", "3gp",
+    "mp4", "m4v", "mov", "mkv", "webm", "avi", "wmv", "flv", "mpg", "mpeg", "m2ts", "mts", "3gp",
+    // (plain ".ts" is left out: it is far more often TypeScript code than video)
     // pictures
     "jpg", "jpeg", "png", "gif", "webp", "heic", "heif", "avif", "jxl",
     // audio
@@ -37,7 +38,7 @@ pub struct Split {
 pub fn split(cwd: &Path, names: &[String]) -> Split {
     let mut s = Split { stored: Vec::new(), stored_bytes: 0, other_files: 0, other_bytes: 0 };
     for name in names {
-        for entry in walkdir::WalkDir::new(cwd.join(name)).into_iter().filter_map(Result::ok) {
+        for entry in walkdir::WalkDir::new(cwd.join(name)).follow_links(true).into_iter().filter_map(Result::ok) {
             if !entry.file_type().is_file() {
                 continue;
             }
@@ -57,11 +58,6 @@ pub fn split(cwd: &Path, names: &[String]) -> Split {
     s
 }
 
-/// 7-Zip switches that leave already-compressed files out of a pass.
-pub fn exclude_switches() -> Vec<String> {
-    COMPRESSED.iter().map(|e| format!("-xr!*.{e}")).collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -77,5 +73,6 @@ mod tests {
         assert_eq!(s.stored, vec![Path::new("f").join("sub").join("clip.MP4").to_string_lossy().to_string()]);
         assert!(is_compressed_name(Path::new("a.tar.zst")));
         assert!(!is_compressed_name(Path::new("a.txt")));
+        assert!(!is_compressed_name(Path::new("app.ts")));
     }
 }

@@ -506,7 +506,7 @@ fn add_impl(
         }
         c.arg(format!("-sfx{}", sfx_module()?.display()));
     }
-    // Case-insensitive matching, so "-xr!*.mp4" also skips "CLIP.MP4".
+    // Case-insensitive name matching, as Windows itself does.
     c.arg("-ssc-");
     c.args(extra);
     if let Some(list) = list {
