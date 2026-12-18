@@ -51,6 +51,11 @@ Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 Download the latest `Riddle-RAR_x.y.z_x64-setup.exe` (or the `.msi`) from
 [Releases](https://github.com/DanRiddle/Riddle-RAR/releases) and run it. No admin rights needed.
 
+From 2.1 on, Riddle-RAR updates itself: when it starts it checks GitHub for a newer release,
+downloads it and installs it (if you're busy, it asks first with a *Restart and update* button).
+Updates are signed, and the app only installs files signed with the Riddle-RAR key. You can turn
+this off in Settings, or check by hand in About > Check for updates.
+
 ## Keyboard shortcuts
 
 | Keys | Action |
@@ -108,8 +113,11 @@ npm run tauri build       # build the installer into src-tauri/target/release/bu
 cd src-tauri && cargo test   # engine tests, including real 7-Zip round trips
 ```
 
-Releases are built by GitHub Actions: push a tag like `v1.0.0` and the workflow attaches the
-installer to a GitHub release.
+Releases are built by GitHub Actions: push a tag like `v2.1.0` and the workflow attaches the
+installers and `latest.json` (the update manifest) to a GitHub release. Release builds are signed
+for the updater with the `TAURI_SIGNING_PRIVATE_KEY` and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+repository secrets; a tag build fails if they are missing. Bump the version in `package.json`,
+`src-tauri/Cargo.toml` and `src-tauri/tauri.conf.json` before tagging.
 
 ## License
 

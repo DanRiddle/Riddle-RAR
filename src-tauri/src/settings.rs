@@ -23,6 +23,8 @@ pub struct Settings {
     pub explorer_menu: Option<bool>,
     pub show_preview: bool,
     pub recovery_percent: u32,
+    /// Download and install new versions when the app starts.
+    pub auto_update: bool,
 }
 
 impl Default for Settings {
@@ -39,6 +41,7 @@ impl Default for Settings {
             explorer_menu: None,
             show_preview: true,
             recovery_percent: 5,
+            auto_update: true,
         }
     }
 }

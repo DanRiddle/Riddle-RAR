@@ -508,7 +508,7 @@ export async function settingsDialog(settings: Settings, info: AppInfo | null, o
   };
   renderThemes();
 
-  const check = (label: string, key: "openFolderAfterExtract" | "confirmDelete" | "showPreview") => {
+  const check = (label: string, key: "openFolderAfterExtract" | "confirmDelete" | "showPreview" | "autoUpdate") => {
     const c = h("input", { type: "checkbox", checked: s[key] });
     c.addEventListener("change", () => {
       s = { ...s, [key]: c.checked };
@@ -573,6 +573,7 @@ export async function settingsDialog(settings: Settings, info: AppInfo | null, o
       check("Open the folder after extracting", "openFolderAfterExtract"),
       check("Ask before deleting files from an archive", "confirmDelete"),
       check("Show the preview pane (F3)", "showPreview"),
+      check("Update Riddle-RAR automatically when it starts", "autoUpdate"),
       menuRow,
       h(
         "div",
@@ -602,7 +603,7 @@ export async function settingsDialog(settings: Settings, info: AppInfo | null, o
 
 // ------------------------------------------------------------ about
 
-export function aboutDialog(info: AppInfo | null): void {
+export function aboutDialog(info: AppInfo | null, checkUpdates: () => void): void {
   const link = (label: string, url: string, icon: string, primary = false) => button(label, primary ? "primary" : "", () => void openUrl(url), icon);
   modal(
     "About",
@@ -613,7 +614,7 @@ export function aboutDialog(info: AppInfo | null): void {
         h("img", { class: "app", src: appIcon, alt: "" }),
         h("h1", {}, "Riddle-RAR"),
         h("div", { class: "hint" }, `Version ${info?.version ?? ""} · free and open source (MIT)`),
-        h("div", { class: "links" }, link("Riddle Coding", PORTFOLIO_URL, `<img src="${riddleLogo}" alt="" style="width:18px;height:18px">`, true), link("Source on GitHub", REPO_URL, ui.github)),
+        h("div", { class: "links" }, link("Riddle Coding", PORTFOLIO_URL, `<img src="${riddleLogo}" alt="" style="width:18px;height:18px">`, true), link("Source on GitHub", REPO_URL, ui.github), button("Check for updates", "", checkUpdates, ui.extract)),
         h(
           "p",
           { class: "credits" },

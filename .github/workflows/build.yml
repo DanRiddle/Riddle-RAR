@@ -56,14 +56,31 @@ jobs:
       - name: Rust tests on Windows
         working-directory: src-tauri
         run: cargo test
+      # Releases are signed so installed copies can update themselves. The key
+      # lives only in the repository secrets; pull requests build unsigned.
       - name: Build installer
-        run: npx tauri build
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+            npx tauri build --config src-tauri/tauri.updater.conf.json
+          } elseif ("${{ github.ref }}".StartsWith("refs/tags/v")) {
+            Write-Error "TAURI_SIGNING_PRIVATE_KEY is not set, so this release could not update installed copies. Add the secret and tag again."
+            exit 1
+          } else {
+            npx tauri build
+          }
       - name: Collect files
         shell: pwsh
+        env:
+          SIGNED: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
         run: |
           New-Item -ItemType Directory -Force out | Out-Null
           Copy-Item src-tauri/target/release/bundle/nsis/*.exe out/
           Copy-Item src-tauri/target/release/bundle/msi/*.msi out/
+          if ($env:SIGNED -eq "true") { node scripts/updater-json.mjs out }
           Get-ChildItem out
       - uses: actions/upload-artifact@v4
         with:
