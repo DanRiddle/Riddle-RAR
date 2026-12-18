@@ -11,6 +11,9 @@ export interface UpdateHooks {
   /** Tell the user an update is downloaded, with a button that installs it. */
   offer(version: string, install: () => void): void;
   notify(message: string, kind: "ok" | "error" | "info"): void;
+  /** A portable copy can't install itself; it only points to the download. */
+  portable(): boolean;
+  offerDownload(version: string): void;
 }
 
 let running = false;
@@ -26,13 +29,17 @@ export async function updateApp(hooks: UpdateHooks, manual = false): Promise<voi
   try {
     const update = await check();
     if (!update) {
-      if (manual) hooks.notify("Riddle-RAR is up to date.", "ok");
+      if (manual) hooks.notify("Riddle RAR is up to date.", "ok");
       return;
     }
-    if (manual) hooks.notify(`Downloading Riddle-RAR ${update.version}…`, "info");
+    if (hooks.portable()) {
+      hooks.offerDownload(update.version);
+      return;
+    }
+    if (manual) hooks.notify(`Downloading Riddle RAR ${update.version}…`, "info");
     await update.download();
     const install = async () => {
-      hooks.notify(`Installing Riddle-RAR ${update.version}. It will restart in a moment.`, "info");
+      hooks.notify(`Installing Riddle RAR ${update.version}. It will restart in a moment.`, "info");
       try {
         await update.install();
         await relaunch();
@@ -44,7 +51,7 @@ export async function updateApp(hooks: UpdateHooks, manual = false): Promise<voi
     else await install();
   } catch (e) {
     // Offline, or GitHub unreachable: try again next start.
-    if (manual) hooks.notify(`Couldn't update Riddle-RAR: ${errorText(e)}`, "error");
+    if (manual) hooks.notify(`Couldn't update Riddle RAR: ${errorText(e)}`, "error");
   } finally {
     running = false;
   }

@@ -1,4 +1,4 @@
-// Riddle-RAR UI entry point: wires the toolbar, browser, dialogs and jobs together.
+// Riddle RAR UI entry point: wires the toolbar, browser, dialogs and jobs together.
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
@@ -9,9 +9,11 @@ import {
   api,
   errorText,
   FORMAT_EXT,
+  ARCHIVE_EXTS,
   isCmdError,
   looksLikeArchive,
   type AppInfo,
+  type BatchReport,
   type Benchmark,
   type Checksums,
   type Entry,
@@ -22,11 +24,11 @@ import {
   type ShellRequest,
 } from "./api";
 import { ArchiveModel, FileList, FolderTree, parentOf } from "./browser";
-import { aboutDialog, askPassword, choose, confirm, createDialog, DONATE_URL, extractDialog, PORTFOLIO_URL, settingsDialog } from "./dialogs";
+import { aboutDialog, askPassword, choose, confirm, createDialog, DONATE_URL, extractDialog, PORTFOLIO_URL, RELEASES_URL, settingsDialog } from "./dialogs";
 import { fileIcon, ui } from "./icons";
 import { JobPanel } from "./jobs";
 import { updateApp, type UpdateHooks } from "./updater";
-import { archiveInfoDialog, benchmarkDialog, checksumDialog, convertDialog, healthDialog, protectDialog, renameDialog, scanDialog } from "./tools";
+import { archiveInfoDialog, batchExtractDialog, batchReportDialog, benchmarkDialog, checksumDialog, convertDialog, healthDialog, protectDialog, renameDialog, scanDialog } from "./tools";
 import { applyTheme, loadCustomThemes } from "./themes";
 import { $, baseName, debounce, dirName, formatSize, h, plural } from "./util";
 import appIcon from "./assets/app-icon.png";
@@ -40,6 +42,10 @@ let cwd = "";
 let query = "";
 /** Passwords typed this session, per archive path. Never written to disk. */
 const passwords = new Map<string, string>();
+/** Archives whose saved passwords were already tried, so a failed lookup isn't repeated. */
+const savedTried = new Set<string>();
+/** Passwords typed with "Remember" ticked; saved once they turn out to work. */
+const rememberWhenOk = new Map<string, string>();
 /** Extract jobs whose folder should open when they finish. */
 const openWhenDone = new Set<number>();
 /** Jobs to retry with a password if they fail for lack of one. */
@@ -156,7 +162,7 @@ async function openArchive(path: string, keepDir = false): Promise<void> {
     try {
       setStatus(`Opening ${baseName(path)}…`);
       const listing = await api.openArchive(path, password);
-      if (password) passwords.set(path, password);
+      passwordWorked(path, password);
       const prevDir = cwd;
       model = new ArchiveModel(listing);
       list.setModel(model);
@@ -165,7 +171,7 @@ async function openArchive(path: string, keepDir = false): Promise<void> {
       searchInput.value = "";
       $("#start").hidden = true;
       $("#browser").hidden = false;
-      void getCurrentWindow().setTitle(`${model.name} - Riddle-RAR`);
+      void getCurrentWindow().setTitle(`${model.name} - Riddle RAR`);
       navigate(keepDir && model.hasDir(prevDir) ? prevDir : "");
       renderChips();
       renderPreview();
@@ -175,7 +181,7 @@ async function openArchive(path: string, keepDir = false): Promise<void> {
     } catch (e) {
       if (isCmdError(e) && (e.kind === "passwordRequired" || e.kind === "wrongPassword")) {
         wrong = wrong || e.kind === "wrongPassword" || password !== null;
-        const pw = await askPassword(baseName(path), wrong);
+        const pw = await getPassword(path, wrong);
         if (pw === null) {
           setStatus("Ready");
           return;
@@ -197,7 +203,7 @@ function closeArchive(): void {
   tree.setModel(null);
   $("#browser").hidden = true;
   $("#start").hidden = false;
-  void getCurrentWindow().setTitle("Riddle-RAR");
+  void getCurrentWindow().setTitle("Riddle RAR");
   renderRecent();
   updateToolbar();
   setStatus("Ready");
@@ -343,6 +349,38 @@ async function openEntry(e: Entry): Promise<void> {
   }
 }
 
+/**
+ * Finds the password for a locked archive: first a saved password that opens
+ * it (tried once per archive per session), otherwise by asking.
+ */
+async function getPassword(archive: string, wrong: boolean): Promise<string | null> {
+  if (settings.trySavedPasswords && !savedTried.has(archive)) {
+    savedTried.add(archive);
+    setStatus(`Trying saved passwords for ${baseName(archive)}…`);
+    const found = await api.findSavedPassword(archive).catch(() => null);
+    updateStatus();
+    if (found) return found;
+  }
+  const answer = await askPassword(baseName(archive), wrong);
+  if (!answer) return null;
+  if (answer.remember) rememberWhenOk.set(archive, answer.password);
+  else rememberWhenOk.delete(archive);
+  return answer.password;
+}
+
+/** Keeps a working password for this session and saves it if the user asked. */
+function passwordWorked(archive: string, pw: string | null): void {
+  if (!pw) return;
+  passwords.set(archive, pw);
+  if (rememberWhenOk.get(archive) === pw) {
+    rememberWhenOk.delete(archive);
+    void api.rememberPassword(pw).then(
+      () => toast("Password saved. Riddle RAR will try it on locked archives.", "ok"),
+      (e) => toast(`Couldn't save the password: ${errorText(e)}`, "error"),
+    );
+  }
+}
+
 /** Runs `fn`, asking for the archive password if needed and retrying. */
 async function withPassword<T>(archive: string, fn: (pw: string | null) => Promise<T>): Promise<T> {
   let pw = passwords.get(archive) ?? null;
@@ -350,11 +388,11 @@ async function withPassword<T>(archive: string, fn: (pw: string | null) => Promi
   for (;;) {
     try {
       const r = await fn(pw);
-      if (pw) passwords.set(archive, pw);
+      passwordWorked(archive, pw);
       return r;
     } catch (e) {
       if (isCmdError(e) && (e.kind === "passwordRequired" || e.kind === "wrongPassword")) {
-        const next = await askPassword(baseName(archive), wrong || e.kind === "wrongPassword");
+        const next = await getPassword(archive, wrong || e.kind === "wrongPassword");
         if (next === null) throw { kind: "cancelled", message: "Cancelled" };
         pw = next;
         wrong = true;
@@ -404,7 +442,9 @@ async function quickExtract(items: Entry[]): Promise<void> {
 }
 
 async function createFlow(sources: string[]): Promise<void> {
-  const choice = await createDialog(sources, settings);
+  const choice = await createDialog(sources, settings, async (profiles) => {
+    settings = await api.saveSettings({ ...settings, profiles });
+  });
   if (!choice) return;
   if (choice.format !== settings.createFormat) {
     settings = await api.saveSettings({ ...settings, createFormat: choice.format });
@@ -455,8 +495,10 @@ async function jobFinished(ev: JobEvent): Promise<void> {
   const wantOpen = openWhenDone.delete(ev.id);
   if (ev.state === "failed" && retry && (ev.errorKind === "passwordRequired" || ev.errorKind === "wrongPassword")) {
     const { archive } = retry;
-    const pw = await askPassword(baseName(archive), ev.errorKind === "wrongPassword");
+    const pw = await getPassword(archive, ev.errorKind === "wrongPassword");
     if (pw !== null) {
+      // The failed attempt is not an error the user needs to see any more.
+      jobPanel.dismiss(ev.id);
       passwords.set(archive, pw);
       const id = await retry.run(pw);
       retryWithPassword.set(id, retry);
@@ -468,7 +510,10 @@ async function jobFinished(ev: JobEvent): Promise<void> {
   checksumLabels.delete(ev.id);
   const jobPath = jobPaths.get(ev.id) ?? "";
   jobPaths.delete(ev.id);
+  if (ev.state === "done" && retry) passwordWorked(retry.archive, passwords.get(retry.archive) ?? null);
   if (ev.state === "done") {
+    if (ev.kind === "batch-extract" && ev.result) batchReportDialog("extract", ev.result as BatchReport, openInSystem);
+    if (ev.kind === "batch-test" && ev.result) batchReportDialog("test", ev.result as BatchReport, openInSystem);
     if (ev.kind === "test") toast(`${ev.title.replace(/^Testing /, "")} is OK. No errors found.`, "ok");
     if (ev.kind === "extract" && wantOpen && ev.output) openInSystem(ev.output);
     if (ev.kind === "create" && ev.output) toast(`Created ${baseName(ev.output)}`, "ok");
@@ -661,6 +706,34 @@ async function testPath(archive: string): Promise<void> {
   retryWithPassword.set(id, { archive, run });
 }
 
+async function pickArchives(title: string): Promise<string[]> {
+  const picked = await openDialog({
+    title,
+    multiple: true,
+    filters: [
+      { name: "Archives", extensions: ARCHIVE_EXTS },
+      { name: "All files", extensions: ["*"] },
+    ],
+  });
+  return Array.isArray(picked) ? picked : picked ? [picked] : [];
+}
+
+async function batchExtractFlow(paths?: string[]): Promise<void> {
+  const archives = paths ?? (await pickArchives("Extract many archives"));
+  if (!archives.length) return;
+  const choice = await batchExtractDialog(archives, settings, async () => {
+    const f = await openDialog({ directory: true, multiple: false, title: "Extract all archives into" });
+    return typeof f === "string" ? f : null;
+  });
+  if (!choice) return;
+  await api.startBatchExtract(archives, choice.dest, choice.overwrite);
+}
+
+async function batchTestFlow(paths?: string[]): Promise<void> {
+  const archives = paths ?? (await pickArchives("Test many archives"));
+  if (archives.length) await api.startBatchTest(archives);
+}
+
 async function testAnyFlow(): Promise<void> {
   if (model) return testFlow();
   const p = await targetArchive("Test an archive");
@@ -760,6 +833,8 @@ function showToolsMenu(anchor: HTMLElement): void {
     "sep",
     { label: windows ? "Scan for viruses" : "Scan for viruses (Windows only)", icon: ui.shield, disabled: !windows, run: () => void scanFlow() },
     { label: "Test for errors", icon: ui.test, run: () => void testAnyFlow() },
+    { label: "Extract many archives…", icon: ui.extract, run: () => void batchExtractFlow() },
+    { label: "Test many archives…", icon: ui.test, run: () => void batchTestFlow() },
     { label: "Protect (add recovery data)…", icon: ui.shield, run: () => void protectFlow() },
     { label: "Check and repair…", icon: ui.repair, run: () => void checkFlow() },
     "sep",
@@ -900,6 +975,8 @@ async function runRequest(action: ShellRequest["action"], paths: string[]): Prom
       return quickCreate(paths, action);
     case "extract-here":
     case "extract-to":
+      // Several archives at once go through one batch job with one summary.
+      if (action === "extract-here" && paths.length > 1) return void (await api.startBatchExtract(paths, null, settings.overwrite));
       for (const p of paths) await extractNextTo(p, action === "extract-here");
       return;
     case "extract":
@@ -937,8 +1014,14 @@ async function extractNextTo(archive: string, smart: boolean): Promise<void> {
 const updateHooks: UpdateHooks = {
   busy: () => model !== null || jobPanel.runningCount() > 0 || document.querySelector(".modal-back") !== null,
   offer: (version, install) =>
-    toast(`Riddle-RAR ${version} is ready to install.`, "info", 0, { label: "Restart and update", run: install }),
+    toast(`Riddle RAR ${version} is ready to install.`, "info", 0, { label: "Restart and update", run: install }),
   notify: (message, kind) => toast(message, kind, kind === "info" ? 8000 : 5000),
+  portable: () => info?.portable ?? false,
+  offerDownload: (version) =>
+    toast(`Riddle RAR ${version} is out. Download the new portable zip to update.`, "info", 0, {
+      label: "Open download page",
+      run: () => void openUrl(RELEASES_URL),
+    }),
 };
 
 // ------------------------------------------------------------ start screen
@@ -1002,16 +1085,16 @@ async function boot(): Promise<void> {
   renderRecent();
   updateToolbar();
   void api.sfxAvailable().then((ok) => (sfxOk = ok));
-  api.appInfo().then((i) => {
+  const infoReady = api.appInfo().then((i) => {
     info = i;
-    if (!i.enginePath) toast("The 7-Zip engine is missing, so archives can't be opened. Reinstall Riddle-RAR.", "error", 15000);
+    if (!i.enginePath) toast("The 7-Zip engine is missing, so archives can't be opened. Reinstall Riddle RAR.", "error", 15000);
   });
   void listen<ShellRequest>("external-request", (e) => queueRequest(e.payload));
   const startup = await api.takeStartupRequest();
   if (startup) queueRequest(startup);
   // Give an Explorer action a moment to open its archive or start its job, so
   // the update never cuts it off; it is offered as a button instead.
-  if (settings.autoUpdate && !import.meta.env.DEV) window.setTimeout(() => void updateApp(updateHooks), startup ? 4000 : 1500);
+  if (settings.autoUpdate && !import.meta.env.DEV) window.setTimeout(() => void infoReady.then(() => updateApp(updateHooks)), startup ? 4000 : 1500);
 }
 
 void boot();

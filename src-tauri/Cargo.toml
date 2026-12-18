@@ -1,6 +1,6 @@
 [package]
 name = "riddle-rar"
-version = "2.1.1"
+version = "2.2.0"
 description = "Riddle-RAR: a free, open-source, modern archive manager"
 authors = ["Dan Riddle (Riddle Coding)"]
 license = "MIT"
@@ -39,6 +39,7 @@ crc32fast = "1"
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.55"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 
 [dev-dependencies]
 tempfile = "3"

@@ -1,4 +1,4 @@
-// Writes out/latest.json, the file installed copies of Riddle-RAR download to
+// Writes out/latest.json, the file installed copies of Riddle RAR download to
 // learn about a new version. Run after `tauri build` with signing enabled:
 // it reads the installers and their .sig files from the bundle folder.
 //
@@ -19,7 +19,8 @@ function signed(kind, ext) {
   const file = readdirSync(dir).find((f) => f.endsWith(ext) && f.includes(version));
   if (!file) throw new Error(`No ${ext} for version ${version} in ${dir}`);
   const signature = readFileSync(join(dir, `${file}.sig`), "utf8").trim();
-  return { signature, url: `${base}/${encodeURIComponent(file)}` };
+  // The release workflow uploads the file with dashes for spaces.
+  return { signature, url: `${base}/${encodeURIComponent(file.replaceAll(" ", "-"))}` };
 }
 
 const nsis = signed("nsis", "-setup.exe");

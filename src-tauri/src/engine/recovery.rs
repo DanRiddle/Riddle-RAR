@@ -69,14 +69,14 @@ impl Header {
     }
 
     fn from_bytes(b: &[u8]) -> EngineResult<Header> {
-        let bad = || EngineError::Failed("The recovery file is damaged or not a Riddle-RAR recovery file.".into());
+        let bad = || EngineError::Failed("The recovery file is damaged or not a Riddle RAR recovery file.".into());
         if b.len() < HEADER_LEN as usize || &b[0..8] != MAGIC {
             return Err(bad());
         }
         let u32_at = |o: usize| u32::from_le_bytes(b[o..o + 4].try_into().unwrap());
         let u64_at = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
         if u32_at(8) != VERSION {
-            return Err(EngineError::Unsupported("This recovery file was made by a newer Riddle-RAR.".into()));
+            return Err(EngineError::Unsupported("This recovery file was made by a newer Riddle RAR.".into()));
         }
         let h = Header {
             block_size: u32_at(12) as usize,
@@ -277,7 +277,7 @@ fn open_record(archive: &Path) -> EngineResult<Record> {
     let path = record_path(archive);
     let mut file = File::open(&path).map_err(|_| {
         EngineError::Failed(format!(
-            "No recovery data found. Riddle-RAR looks for {} next to the archive.",
+            "No recovery data found. Riddle RAR looks for {} next to the archive.",
             path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()
         ))
     })?;

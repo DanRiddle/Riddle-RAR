@@ -1,6 +1,6 @@
 //! Virus scan through Microsoft Defender's command-line scanner (MpCmdRun.exe),
 //! which ships with Windows 10 and 11. Defender looks inside archives itself.
-//! Riddle-RAR only reports what it finds and never deletes anything.
+//! Riddle RAR only reports what it finds and never deletes anything.
 
 use super::model::*;
 use serde::Serialize;

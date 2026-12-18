@@ -1,6 +1,6 @@
 # Third-party notices
 
-Riddle-RAR's own code is MIT licensed (see `LICENSE`). The Windows installer
+Riddle RAR's own code is MIT licensed (see `LICENSE`). The Windows installer
 also ships the following unmodified third-party software.
 
 ## 7-Zip
@@ -14,7 +14,7 @@ also ships the following unmodified third-party software.
   decompression code may not be used to develop a RAR (WinRAR) compatible
   archiver. The full text is installed as `bin/License.txt`.
 
-Riddle-RAR calls 7-Zip as a separate program and does not change it. You can
+Riddle RAR calls 7-Zip as a separate program and does not change it. You can
 replace `bin/7z.exe` and `bin/7z.dll` with any other 7-Zip build of your own.
 
 ## Rust and JavaScript libraries
@@ -25,5 +25,5 @@ licenses. Run `cargo tree` in `src-tauri` and `npm ls` for the full list.
 
 ## Trademarks
 
-RAR and WinRAR are trademarks of their owners. Riddle-RAR is an independent
+RAR and WinRAR are trademarks of their owners. Riddle RAR is an independent
 project, is not affiliated with RARLAB or WinRAR, and contains no WinRAR code.

@@ -25,6 +25,50 @@ pub struct Settings {
     pub recovery_percent: u32,
     /// Download and install new versions when the app starts.
     pub auto_update: bool,
+    /// Try saved passwords before asking when an archive is locked.
+    pub try_saved_passwords: bool,
+    /// Compression presets shown in the Create dialog.
+    pub profiles: Vec<Profile>,
+}
+
+/// A named set of Create dialog choices, such as "Email (ZIP, 25 MB parts)".
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct Profile {
+    pub name: String,
+    pub format: CreateFormat,
+    pub level: Level,
+    #[serde(default)]
+    pub encrypt_names: bool,
+    #[serde(default)]
+    pub volume_size: Option<u64>,
+    #[serde(default)]
+    pub sfx: bool,
+    /// Ask for a password when this profile is picked.
+    #[serde(default)]
+    pub ask_password: bool,
+}
+
+const MB: u64 = 1024 * 1024;
+
+pub fn builtin_profiles() -> Vec<Profile> {
+    let p = |name: &str, format, level, volume_size, sfx, ask_password| Profile {
+        name: name.into(),
+        format,
+        level,
+        encrypt_names: ask_password,
+        volume_size,
+        sfx,
+        ask_password,
+    };
+    vec![
+        p("Email attachment (ZIP, 25 MB parts)", CreateFormat::Zip, Level::Balanced, Some(25 * MB), false, false),
+        p("Backup (7z, smallest)", CreateFormat::SevenZ, Level::Smallest, None, false, false),
+        p("Private (7z, password, hidden names)", CreateFormat::SevenZ, Level::Balanced, None, false, true),
+        p("Quick (ZIP, fast)", CreateFormat::Zip, Level::Fast, None, false, false),
+        p("Self-extracting program (.exe)", CreateFormat::SevenZ, Level::Balanced, None, true, false),
+        p("Linux / server (tar.zst)", CreateFormat::TarZst, Level::Balanced, None, false, false),
+    ]
 }
 
 impl Default for Settings {
@@ -42,6 +86,8 @@ impl Default for Settings {
             show_preview: true,
             recovery_percent: 5,
             auto_update: true,
+            try_saved_passwords: true,
+            profiles: builtin_profiles(),
         }
     }
 }
@@ -107,7 +153,7 @@ pub fn custom_themes(dir: &Path) -> Vec<CustomTheme> {
 }
 
 pub const SAMPLE_THEME: &str = r#"/* name: My Theme */
-/* Copy this file, rename it, and change the colours. Riddle-RAR picks up every
+/* Copy this file, rename it, and change the colours. Riddle RAR picks up every
    .css file in this folder: choose it under Settings > Theme. Restart is not needed,
    just reopen the Theme menu. */
 :root[data-theme="custom:sample-theme"] {
@@ -169,5 +215,16 @@ mod tests {
         let s: Settings = serde_json::from_str(r#"{"theme":"light"}"#).unwrap();
         assert_eq!(s.theme, "light");
         assert!(s.confirm_delete);
+        assert!(s.try_saved_passwords);
+        assert_eq!(s.profiles, builtin_profiles());
+    }
+
+    #[test]
+    fn profiles_round_trip() {
+        let s = Settings::default();
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"volumeSize\":26214400"));
+        let back: Settings = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.profiles, s.profiles);
     }
 }

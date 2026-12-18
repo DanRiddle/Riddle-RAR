@@ -1,6 +1,6 @@
 //! Explorer right-click menu and command-line requests.
 //!
-//! The menu is a classic cascading "Riddle-RAR" entry written under
+//! The menu is a classic cascading "Riddle RAR" entry written under
 //! HKEY_CURRENT_USER (no admin rights). On Windows 11 it appears under
 //! "Show more options". Each item starts `riddle-rar.exe --action <name> "%1"`;
 //! when several files are selected Explorer starts one process per file, and
@@ -85,16 +85,16 @@ mod imp {
             ("7z", "Compress to 7z", "7z"),
             ("scan", "Scan with Microsoft Defender", "scan"),
         ];
-        write_menu(r"Software\Classes\*\shell", KEY, "Riddle-RAR", exe, &compress)?;
-        write_menu(r"Software\Classes\Directory\shell", KEY, "Riddle-RAR", exe, &compress)?;
+        write_menu(r"Software\Classes\*\shell", KEY, "Riddle RAR", exe, &compress)?;
+        write_menu(r"Software\Classes\Directory\shell", KEY, "Riddle RAR", exe, &compress)?;
         let archive = [
-            ("open", "Open in Riddle-RAR", "open"),
+            ("open", "Open in Riddle RAR", "open"),
             ("xhere", "Extract here (smart)", "extract-here"),
             ("xto", "Extract to its own folder", "extract-to"),
             ("x", "Extract files…", "extract"),
         ];
         for e in ARCHIVE_EXTS {
-            write_menu(&format!(r"Software\Classes\SystemFileAssociations\.{e}\shell"), ARCHIVE_KEY, "Extract with Riddle-RAR", exe, &archive)?;
+            write_menu(&format!(r"Software\Classes\SystemFileAssociations\.{e}\shell"), ARCHIVE_KEY, "Extract with Riddle RAR", exe, &archive)?;
         }
         Ok(())
     }

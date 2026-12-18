@@ -2,15 +2,16 @@
 // The Tools dialogs (info, protect, convert, results) live in tools.ts.
 import { open as openDialog, save as saveDialog } from "@tauri-apps/plugin-dialog";
 import { openPath, openUrl } from "@tauri-apps/plugin-opener";
-import { api, errorText, FORMAT_EXT, type AppInfo, type CreateFormat, type Level, type Overwrite, type Settings } from "./api";
+import { api, errorText, FORMAT_EXT, type AppInfo, type CreateFormat, type Level, type Overwrite, type Profile, type SavedPassword, type Settings } from "./api";
 import { ui } from "./icons";
 import { applyTheme, BUILTIN_THEMES, customThemes, loadCustomThemes } from "./themes";
-import { baseName, h, passwordStrength, plural } from "./util";
+import { baseName, formatSize, h, passwordStrength, plural } from "./util";
 import appIcon from "./assets/app-icon.png";
 import riddleLogo from "./assets/riddle-coding-logo.png";
 
 export const PORTFOLIO_URL = "https://riddlecoding.com";
 export const REPO_URL = "https://github.com/DanRiddle/Riddle-RAR";
+export const RELEASES_URL = "https://github.com/DanRiddle/Riddle-RAR/releases/latest";
 export const DONATE_URL = "https://ko-fi.com/dantheman7777";
 
 export interface ModalHandle {
@@ -95,7 +96,9 @@ export function passwordField(label: string, onEnter?: () => void, withMeter = f
   const eye = h("button", { class: "iconbtn", type: "button", title: "Show password", "aria-label": "Show password" });
   eye.innerHTML = ui.eye;
   eye.addEventListener("click", () => (input.type = input.type === "password" ? "text" : "password"));
-  if (onEnter) input.addEventListener("keydown", (e) => e.key === "Enter" && onEnter());
+  // preventDefault stops the Enter from also "clicking" the button that gets
+  // focus back when the dialog closes.
+  if (onEnter) input.addEventListener("keydown", (e) => e.key === "Enter" && (e.preventDefault(), onEnter()));
   const meter = h("div", { class: "meter", "data-score": "0" }, h("i"), h("i"), h("i"), h("i"), h("span"));
   if (withMeter) {
     input.addEventListener("input", () => {
@@ -110,20 +113,64 @@ export function passwordField(label: string, onEnter?: () => void, withMeter = f
 
 // ------------------------------------------------------------ simple dialogs
 
-export function askPassword(archiveName: string, wrong: boolean): Promise<string | null> {
+export interface PasswordAnswer {
+  password: string;
+  /** Save it to the password list once it is known to work. */
+  remember: boolean;
+}
+
+export function askPassword(archiveName: string, wrong: boolean): Promise<PasswordAnswer | null> {
   return new Promise((resolve) => {
     let done = false;
-    const finish = (v: string | null) => {
+    const finish = (v: PasswordAnswer | null) => {
       if (done) return;
       done = true;
       m.close();
       resolve(v);
     };
-    const pw = passwordField("Password", () => finish(pw.input.value));
+    const ok = () => finish({ password: pw.input.value, remember: remember.checked });
+    const pw = passwordField("Password", ok);
+    const remember = h("input", { type: "checkbox" });
     const m = modal(
       wrong ? "Wrong password, try again" : "Password needed",
-      [h("p", { class: "hint" }, `${archiveName} is encrypted. Enter its password to continue.`), pw.el],
-      [button("Cancel", "", () => finish(null)), button("Unlock", "primary", () => finish(pw.input.value))],
+      [
+        h("p", { class: "hint" }, `${archiveName} is encrypted. Enter its password to continue.`),
+        pw.el,
+        h(
+          "label",
+          { class: "check", title: "Riddle RAR tries saved passwords on locked archives before asking. Manage them in Settings." },
+          remember,
+          "Remember this password on this PC",
+        ),
+      ],
+      [button("Cancel", "", () => finish(null)), button("Unlock", "primary", ok)],
+      () => {
+        if (!done) {
+          done = true;
+          resolve(null);
+        }
+      },
+    );
+  });
+}
+
+/** Asks for one line of text, such as a profile name. */
+export function promptText(title: string, label: string, initial = "", okLabel = "OK"): Promise<string | null> {
+  return new Promise((resolve) => {
+    let done = false;
+    const input = h("input", { class: "input", spellcheck: "false", value: initial, autofocus: "" });
+    const finish = (v: string | null) => {
+      if (done) return;
+      if (v !== null && !v.trim()) return input.focus();
+      done = true;
+      m.close();
+      resolve(v === null ? null : v.trim());
+    };
+    input.addEventListener("keydown", (e) => e.key === "Enter" && (e.preventDefault(), finish(input.value)));
+    const m = modal(
+      title,
+      [h("div", { class: "field" }, h("label", {}, label), input)],
+      [button("Cancel", "", () => finish(null)), button(okLabel, "primary", () => finish(input.value))],
       () => {
         if (!done) {
           done = true;
@@ -249,7 +296,7 @@ export async function extractDialog(opts: {
           : null,
       );
     };
-    destInput.addEventListener("keydown", (e) => e.key === "Enter" && finish(true));
+    destInput.addEventListener("keydown", (e) => e.key === "Enter" && (e.preventDefault(), finish(true)));
     const m = modal(
       `Extract ${baseName(opts.archive)}`,
       [
@@ -301,6 +348,7 @@ const FORMATS: { value: CreateFormat; label: string; hint: string }[] = [
 
 const VOLUMES: { value: string; label: string; bytes: number | null }[] = [
   { value: "none", label: "Don't split", bytes: null },
+  { value: "25m", label: "25 MB (email)", bytes: 25 * 1024 * 1024 },
   { value: "100m", label: "100 MB", bytes: 100 * 1024 * 1024 },
   { value: "700m", label: "700 MB (CD)", bytes: 700 * 1024 * 1024 },
   { value: "2g", label: "2 GB", bytes: 2 * 1024 ** 3 },
@@ -317,7 +365,26 @@ export function replaceExt(path: string, ext: string): string {
   return `${dir}${stem}.${ext}`;
 }
 
-export async function createDialog(initialSources: string[], settings: Settings): Promise<CreateChoice | null> {
+function volumeValue(bytes: number | null, select: HTMLSelectElement): string {
+  if (bytes === null) return "none";
+  const known = VOLUMES.find((v) => v.bytes === bytes);
+  if (known) return known.value;
+  const value = `b${bytes}`;
+  if (!select.querySelector(`option[value="${value}"]`)) select.append(h("option", { value }, formatSize(bytes)));
+  return value;
+}
+
+function volumeBytes(value: string): number | null {
+  if (value.startsWith("b")) return Number(value.slice(1)) || null;
+  return VOLUMES.find((v) => v.value === value)?.bytes ?? null;
+}
+
+export async function createDialog(
+  initialSources: string[],
+  settings: Settings,
+  saveProfiles: (profiles: Profile[]) => Promise<void>,
+): Promise<CreateChoice | null> {
+  let profiles = settings.profiles.slice();
   let sources = initialSources.slice();
   let format: CreateFormat = settings.createFormat;
   const canSfx = await api.sfxAvailable();
@@ -385,6 +452,7 @@ export async function createDialog(initialSources: string[], settings: Settings)
     };
     const fmt = segmented(FORMATS, format, (v) => {
       format = v;
+      profileSel.value = "";
       syncFormat();
     });
     const level = segmented<Level>(
@@ -395,8 +463,52 @@ export async function createDialog(initialSources: string[], settings: Settings)
         { value: "store", label: "Store", hint: "No compression" },
       ],
       settings.createLevel,
-      () => undefined,
+      () => (profileSel.value = ""),
     );
+
+    // Profiles: saved sets of the choices below.
+    const advanced = h("details", { class: "advanced" });
+    const profileSel = h("select", { class: "input", "aria-label": "Profile" });
+    const renderProfiles = (selected = "") => {
+      profileSel.replaceChildren(
+        h("option", { value: "" }, "Custom (pick options below)"),
+        ...profiles.map((p, i) => h("option", { value: String(i) }, p.name)),
+      );
+      profileSel.value = selected;
+    };
+    const applyProfile = (p: Profile) => {
+      format = p.format;
+      fmt.set(p.format);
+      level.set(p.level);
+      encNames.checked = p.encryptNames || !p.askPassword;
+      sfx.checked = p.sfx;
+      volume.value = volumeValue(p.volumeSize, volume);
+      syncFormat();
+      if (p.askPassword || p.volumeSize !== null || p.sfx) advanced.open = true;
+      if (p.askPassword) requestAnimationFrame(() => pw.input.focus());
+    };
+    profileSel.addEventListener("change", () => {
+      const p = profiles[Number(profileSel.value)];
+      if (profileSel.value !== "" && p) applyProfile(p);
+    });
+    const saveProfile = button("Save as profile…", "small", async () => {
+      const name = await promptText("Save profile", "Profile name", "", "Save");
+      if (!name) return;
+      const p: Profile = {
+        name,
+        format,
+        level: level.get(),
+        encryptNames: format === "7z" && encNames.checked,
+        volumeSize: format === "7z" || format === "zip" ? volumeBytes(volume.value) : null,
+        sfx: wantSfx(),
+        askPassword: (format === "7z" || format === "zip") && pw.input.value !== "",
+      };
+      profiles = [...profiles.filter((x) => x.name.toLowerCase() !== name.toLowerCase()), p];
+      await saveProfiles(profiles);
+      renderProfiles(String(profiles.length - 1));
+    });
+    for (const el of [volume, sfx, encNames]) el.addEventListener("change", () => (profileSel.value = ""));
+    renderProfiles();
     const browse = button("Browse…", "", async () => {
       const p = await saveDialog({
         title: "Save archive as",
@@ -418,7 +530,7 @@ export async function createDialog(initialSources: string[], settings: Settings)
       m.close();
       if (!ok) return resolve(null);
       const canPw = format === "7z" || format === "zip";
-      const vol = VOLUMES.find((v) => v.value === volume.value)?.bytes ?? null;
+      const vol = volumeBytes(volume.value);
       resolve({
         dest: dest.value.trim(),
         sources,
@@ -437,14 +549,14 @@ export async function createDialog(initialSources: string[], settings: Settings)
       [
         h("div", { class: "field" }, srcLabel, srcBox, h("div", { style: "display:flex;gap:8px" }, button("Add files…", "small", () => void addPaths(false), ui.add), button("Add folder…", "small", () => void addPaths(true), ui.add))),
         h("div", { class: "field" }, h("label", {}, "Save as"), h("div", { class: "row-input" }, dest, browse)),
+        h("div", { class: "field" }, h("label", {}, "Profile"), h("div", { class: "row-input" }, profileSel, saveProfile)),
         h("div", { class: "field" }, h("span", { class: "label" }, "Format"), fmt.el),
         h("div", { class: "field" }, h("span", { class: "label" }, "Compression"), level.el),
-        h(
-          "details",
-          { class: "advanced" },
+        (advanced.append(
           h("summary", {}, "Password, splitting and self-extracting"),
           h("div", { style: "display:grid;gap:14px" }, pw.el, encRow, pwNote, h("div", { class: "field" }, h("label", {}, "Split into parts"), volume), sfxRow),
         ),
+        advanced),
       ],
       [button("Cancel", "", () => void finish(false)), createBtn],
       () => {
@@ -509,7 +621,7 @@ export async function settingsDialog(settings: Settings, info: AppInfo | null, o
   };
   renderThemes();
 
-  const check = (label: string, key: "openFolderAfterExtract" | "confirmDelete" | "showPreview" | "autoUpdate") => {
+  const check = (label: string, key: "openFolderAfterExtract" | "confirmDelete" | "showPreview" | "autoUpdate" | "trySavedPasswords") => {
     const c = h("input", { type: "checkbox", checked: s[key] });
     c.addEventListener("change", () => {
       s = { ...s, [key]: c.checked };
@@ -557,8 +669,34 @@ export async function settingsDialog(settings: Settings, info: AppInfo | null, o
     }
   });
   const menuRow = menuStatus.supported
-    ? h("div", { class: "field" }, h("label", { class: "check" }, menuBox, "Add Riddle-RAR to the Explorer right-click menu"), menuNote)
+    ? h("div", { class: "field" }, h("label", { class: "check" }, menuBox, "Add Riddle RAR to the Explorer right-click menu"), menuNote)
     : null;
+
+  // Compression profiles.
+  const profileList = h("ul", { class: "plist" });
+  const renderProfileList = () => {
+    profileList.replaceChildren(
+      ...s.profiles.map((p, i) => {
+        const x = h("button", { class: "iconbtn", title: "Delete profile", "aria-label": `Delete profile ${p.name}` });
+        x.innerHTML = ui.close;
+        x.addEventListener("click", () => {
+          s = { ...s, profiles: s.profiles.filter((_, j) => j !== i) };
+          save();
+          renderProfileList();
+        });
+        return h("li", {}, h("span", {}, p.name), x);
+      }),
+      ...(s.profiles.length ? [] : [h("li", { class: "hint" }, "No profiles. Save one from the Create dialog.")]),
+    );
+  };
+  renderProfileList();
+  const restoreProfiles = button("Restore the built-in profiles", "small", async () => {
+    const defaults = await api.defaultProfiles();
+    const names = new Set(s.profiles.map((p) => p.name));
+    s = { ...s, profiles: [...defaults.filter((p) => !names.has(p.name)), ...s.profiles] };
+    save();
+    renderProfileList();
+  });
 
   modal(
     "Settings",
@@ -574,8 +712,19 @@ export async function settingsDialog(settings: Settings, info: AppInfo | null, o
       check("Open the folder after extracting", "openFolderAfterExtract"),
       check("Ask before deleting files from an archive", "confirmDelete"),
       check("Show the preview pane (F3)", "showPreview"),
-      check("Update Riddle-RAR automatically when it starts", "autoUpdate"),
+      info?.portable
+        ? h("p", { class: "hint" }, "Portable mode: settings and saved passwords are kept in the data folder next to Riddle RAR. Updates are offered but not installed automatically.")
+        : check("Update Riddle RAR automatically when it starts", "autoUpdate"),
       menuRow,
+      h(
+        "div",
+        { class: "group" },
+        h("span", { class: "label" }, "Passwords"),
+        check("Try my saved passwords before asking", "trySavedPasswords"),
+        h("div", {}, button("Manage saved passwords…", "small", () => void passwordManagerDialog(), ui.lock)),
+        h("small", { class: "hint" }, info?.platform === "windows" ? "Saved passwords are encrypted with your Windows account and never leave this PC." : "Saved passwords are stored in your settings folder, readable only by you."),
+      ),
+      h("div", { class: "field" }, h("span", { class: "label" }, "Compression profiles"), profileList, h("div", {}, restoreProfiles)),
       h(
         "div",
         { class: "field" },
@@ -593,10 +742,80 @@ export async function settingsDialog(settings: Settings, info: AppInfo | null, o
             h("dd", {}, info.enginePath ?? "-"),
             h("dt", {}, "Settings folder"),
             h("dd", {}, info.configDir),
+            h("dt", {}, "Mode"),
+            h("dd", {}, info.portable ? "Portable" : "Installed"),
           )
         : null,
     ],
     [],
+    () => undefined,
+    true,
+  );
+}
+
+// ------------------------------------------------------------ saved passwords
+
+export async function passwordManagerDialog(): Promise<void> {
+  let list: SavedPassword[] = await api.getSavedPasswords().catch(() => []);
+  const rows = h("div", { class: "pwlist" });
+  const status = h("small", { class: "hint" });
+  const persist = async () => {
+    try {
+      list = await api.setSavedPasswords(list);
+      status.textContent = "Saved.";
+    } catch (e) {
+      status.textContent = `Couldn't save: ${errorText(e)}`;
+    }
+    render();
+  };
+  const render = () => {
+    rows.replaceChildren(
+      ...list.map((p, i) => {
+        const shown = h("code", {}, "•".repeat(Math.min(p.password.length, 12)));
+        const eye = h("button", { class: "iconbtn", title: "Show password", "aria-label": "Show password" });
+        eye.innerHTML = ui.eye;
+        eye.addEventListener("click", () => (shown.textContent = shown.textContent === p.password ? "•".repeat(Math.min(p.password.length, 12)) : p.password));
+        const label = h("input", { class: "input", value: p.label, placeholder: "Label (optional)", spellcheck: "false" });
+        label.addEventListener("change", () => {
+          list[i] = { ...p, label: label.value };
+          void persist();
+        });
+        const del = h("button", { class: "iconbtn", title: "Delete", "aria-label": "Delete password" });
+        del.innerHTML = ui.close;
+        del.addEventListener("click", () => {
+          list = list.filter((_, j) => j !== i);
+          void persist();
+        });
+        return h("div", { class: "pwrow" }, label, shown, eye, del);
+      }),
+      ...(list.length ? [] : [h("p", { class: "hint" }, "No saved passwords yet. Tick \"Remember this password\" when you unlock an archive, or add one here.")]),
+    );
+  };
+  const add = passwordField("Add a password");
+  add.input.setAttribute("autofocus", "");
+  const addLabel = h("input", { class: "input", placeholder: "Label (optional)", spellcheck: "false" });
+  const addBtn = button("Add", "small", () => {
+    if (!add.input.value) return add.input.focus();
+    list = [{ label: addLabel.value, password: add.input.value }, ...list];
+    add.input.value = "";
+    addLabel.value = "";
+    void persist();
+  });
+  add.input.addEventListener("keydown", (e) => e.key === "Enter" && addBtn.click());
+  render();
+  modal(
+    "Saved passwords",
+    [
+      h("p", { class: "hint" }, "When an archive is locked, Riddle RAR quietly tries these first, newest first, and only asks if none of them work."),
+      rows,
+      h("div", { class: "pwadd" }, add.el, h("div", { class: "field" }, h("label", {}, "Label"), addLabel), addBtn),
+      status,
+    ],
+    [button("Delete all", "danger", async () => {
+      if (!list.length || !(await confirm("Delete all saved passwords?", "Riddle RAR will forget every saved password. This can't be undone.", "Delete all", true))) return;
+      list = [];
+      void persist();
+    })],
     () => undefined,
     true,
   );
@@ -613,14 +832,14 @@ export function aboutDialog(info: AppInfo | null, checkUpdates: () => void): voi
         "div",
         { class: "about" },
         h("img", { class: "app", src: appIcon, alt: "" }),
-        h("h1", {}, "Riddle-RAR"),
+        h("h1", {}, "Riddle RAR"),
         h("div", { class: "hint" }, `Version ${info?.version ?? ""} · free and open source (MIT)`),
-        h("p", { class: "hint" }, "Riddle-RAR is free, with no ads. If it saves you time, a coffee on Ko-fi keeps it going."),
+        h("p", { class: "hint" }, "Riddle RAR is free, with no ads. If it saves you time, a coffee on Ko-fi keeps it going."),
         h("div", { class: "links" }, link("Riddle Coding", PORTFOLIO_URL, `<img src="${riddleLogo}" alt="" style="width:18px;height:18px">`, true), link("Support on Ko-fi", DONATE_URL, ui.heart), link("Source on GitHub", REPO_URL, ui.github), button("Check for updates", "", checkUpdates, ui.extract)),
         h(
           "p",
           { class: "credits" },
-          "Made by Dan Riddle. Archive engine: 7-Zip by Igor Pavlov (GNU LGPL + unRAR restriction), bundled unchanged. RAR is a format of RARLAB; Riddle-RAR reads RAR archives but does not create them. Riddle-RAR is not affiliated with WinRAR or RARLAB.",
+          "Made by Dan Riddle. Archive engine: 7-Zip by Igor Pavlov (GNU LGPL + unRAR restriction), bundled unchanged. RAR is a format of RARLAB; Riddle RAR reads RAR archives but does not create them. Riddle RAR is not affiliated with WinRAR or RARLAB.",
         ),
       ),
     ],

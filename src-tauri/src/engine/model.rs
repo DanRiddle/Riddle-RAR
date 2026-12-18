@@ -60,7 +60,7 @@ pub enum Level {
     Smallest,
 }
 
-/// Formats Riddle-RAR can write.
+/// Formats Riddle RAR can write.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "kebab-case")]
 pub enum CreateFormat {
@@ -105,7 +105,7 @@ pub enum EngineError {
     Cancelled,
     #[error("{0}")]
     Unsupported(String),
-    #[error("The archive engine (7-Zip) was not found. Reinstall Riddle-RAR.")]
+    #[error("The archive engine (7-Zip) was not found. Reinstall Riddle RAR.")]
     EngineMissing,
     #[error("{0}")]
     Failed(String),

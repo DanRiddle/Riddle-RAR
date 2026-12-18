@@ -104,7 +104,7 @@ fn classify_failure(code: Option<i32>, output: &str) -> EngineError {
         return EngineError::PasswordRequired;
     }
     if lower.contains("cannot open the file as archive") || lower.contains("can not open the file as archive") {
-        return EngineError::Unsupported("This file is not an archive Riddle-RAR can open, or it is damaged.".into());
+        return EngineError::Unsupported("This file is not an archive Riddle RAR can open, or it is damaged.".into());
     }
     let detail: Vec<&str> = output
         .lines()
@@ -341,11 +341,19 @@ pub fn extract(
 }
 
 pub fn test(archive: &Path, password: Option<&str>, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
+    test_items(archive, &[], password, cancel, on_progress)
+}
+
+/// Tests `items` (everything when empty).
+pub fn test_items(archive: &Path, items: &[String], password: Option<&str>, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
     let mut c = job_command("t")?;
     if let Some(p) = password_arg(password) {
         c.arg(p);
     }
     c.arg("--").arg(archive);
+    for i in items {
+        c.arg(i);
+    }
     run_with_progress(c, cancel, on_progress)
 }
 
