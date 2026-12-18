@@ -25,6 +25,15 @@ Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 - **Themes:** Dark, Light, Riddle Gold, Midnight Blue, Follow Windows, plus your own.
 - No nag screens, no ads, no telemetry.
 
+### New in 2.2.1
+
+- **Faster on videos and photos:** when you make a 7z or ZIP, files that are already compressed
+  (videos, photos, music, other archives) are stored as they are and only the rest is compressed.
+  On a 5 GB folder of videos this took 7z Balanced from about 5 minutes down to about 1.
+- **Warnings for incomplete archives:** if an archive is cut short or only part of it can be read
+  (for example an unfinished download), Riddle RAR now says so when you open it instead of quietly
+  showing only the readable part.
+
 ### New in 2.2
 
 - **Saved passwords:** tick *Remember this password* when you unlock an archive. Next time a locked

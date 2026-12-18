@@ -27,6 +27,8 @@ export interface Listing {
   comment: string | null;
   /** A Riddle RAR recovery file (.rrec) sits next to the archive. */
   hasRecovery: boolean;
+  /** Problems found while reading, such as an incomplete download. */
+  problems: string[];
   entries: Entry[];
 }
 

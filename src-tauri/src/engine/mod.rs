@@ -563,6 +563,51 @@ mod tests {
         assert_eq!(smart_target(Path::new("/d/x.zip"), false), Path::new("/d/x"));
     }
 
+    /// An archive with unreadable data after it, or one cut short, still
+    /// opens, with a warning saying files may be missing.
+    #[test]
+    fn incomplete_archives_open_with_a_warning() {
+        if sevenzip::engine().is_err() {
+            eprintln!("7-Zip not found, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for i in 0..4 {
+            std::fs::write(src.join(format!("f{i}.bin")), vec![i as u8; 300_000]).unwrap();
+        }
+        let good = dir.path().join("good.zip");
+        let sources = vec![src.clone()];
+        let req = CreateRequest {
+            dest: &good,
+            sources: &sources,
+            format: CreateFormat::Zip,
+            level: Level::Store,
+            password: None,
+            encrypt_names: false,
+            volume_size: None,
+            sfx: false,
+        };
+        create(&req, &CancelToken::default(), &mut |_| {}).unwrap();
+        let bytes = std::fs::read(&good).unwrap();
+        assert!(list(&good, None).unwrap().problems.is_empty());
+
+        let padded = dir.path().join("padded.zip");
+        let mut p = bytes.clone();
+        p.extend_from_slice(&vec![0u8; 2_000_000]);
+        std::fs::write(&padded, p).unwrap();
+        let l = list(&padded, None).unwrap();
+        assert_eq!(l.problems.len(), 1, "{:?}", l.problems);
+        assert!(l.problems[0].contains("can't be read"), "{:?}", l.problems);
+
+        let cut = dir.path().join("cut.zip");
+        std::fs::write(&cut, &bytes[..bytes.len() * 2 / 3]).unwrap();
+        let l = list(&cut, None).unwrap();
+        assert!(!l.entries.is_empty());
+        assert!(l.problems.iter().any(|p| p.contains("ends too early")), "{:?}", l.problems);
+    }
+
     /// Videos are stored, text is compressed, and every file arrives.
     #[test]
     fn media_is_stored_and_the_rest_compressed() {
