@@ -5,6 +5,8 @@
 <p align="center">A free, open-source archive manager for Windows. Fast, themeable and simple to use.<br>
 Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 
+<p align="center"><a href="https://ko-fi.com/dantheman7777"><img src="https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?logo=ko-fi&amp;logoColor=white" alt="Support on Ko-fi"></a></p>
+
 ![Riddle-RAR, dark theme](docs/screenshots/dark.png)
 
 ## What it does
@@ -124,4 +126,8 @@ repository secrets; a tag build fails if they are missing. Bump the version in `
 MIT, see [LICENSE](LICENSE). The bundled 7-Zip engine has its own license, see
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
-If Riddle-RAR helps you, visit [riddlecoding.com](https://riddlecoding.com).
+## Support
+
+Riddle-RAR is free, with no ads or nag screens. If it helps you, you can
+[buy me a coffee on Ko-fi](https://ko-fi.com/dantheman7777), and visit
+[riddlecoding.com](https://riddlecoding.com) for my other projects.

@@ -11,6 +11,7 @@ import riddleLogo from "./assets/riddle-coding-logo.png";
 
 export const PORTFOLIO_URL = "https://riddlecoding.com";
 export const REPO_URL = "https://github.com/DanRiddle/Riddle-RAR";
+export const DONATE_URL = "https://ko-fi.com/dantheman7777";
 
 export interface ModalHandle {
   close(): void;
@@ -614,7 +615,8 @@ export function aboutDialog(info: AppInfo | null, checkUpdates: () => void): voi
         h("img", { class: "app", src: appIcon, alt: "" }),
         h("h1", {}, "Riddle-RAR"),
         h("div", { class: "hint" }, `Version ${info?.version ?? ""} · free and open source (MIT)`),
-        h("div", { class: "links" }, link("Riddle Coding", PORTFOLIO_URL, `<img src="${riddleLogo}" alt="" style="width:18px;height:18px">`, true), link("Source on GitHub", REPO_URL, ui.github), button("Check for updates", "", checkUpdates, ui.extract)),
+        h("p", { class: "hint" }, "Riddle-RAR is free, with no ads. If it saves you time, a coffee on Ko-fi keeps it going."),
+        h("div", { class: "links" }, link("Riddle Coding", PORTFOLIO_URL, `<img src="${riddleLogo}" alt="" style="width:18px;height:18px">`, true), link("Support on Ko-fi", DONATE_URL, ui.heart), link("Source on GitHub", REPO_URL, ui.github), button("Check for updates", "", checkUpdates, ui.extract)),
         h(
           "p",
           { class: "credits" },

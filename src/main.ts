@@ -22,7 +22,7 @@ import {
   type ShellRequest,
 } from "./api";
 import { ArchiveModel, FileList, FolderTree, parentOf } from "./browser";
-import { aboutDialog, askPassword, choose, confirm, createDialog, extractDialog, PORTFOLIO_URL, settingsDialog } from "./dialogs";
+import { aboutDialog, askPassword, choose, confirm, createDialog, DONATE_URL, extractDialog, PORTFOLIO_URL, settingsDialog } from "./dialogs";
 import { fileIcon, ui } from "./icons";
 import { JobPanel } from "./jobs";
 import { updateApp, type UpdateHooks } from "./updater";
@@ -100,6 +100,8 @@ $("#start-new").innerHTML = ui.create;
 $("#start-new").append("Create archive…");
 $("#start-new").addEventListener("click", () => void createFlow([]));
 $("#status-link").addEventListener("click", () => void openUrl(PORTFOLIO_URL));
+$("#status-donate").insertAdjacentHTML("afterbegin", ui.heart);
+$("#status-donate").addEventListener("click", () => void openUrl(DONATE_URL));
 
 // ------------------------------------------------------------ toasts
 

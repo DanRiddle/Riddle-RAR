@@ -290,6 +290,9 @@ details.advanced[open] summary { margin-bottom: 10px; }
 .status .grow { flex: 1; }
 .status a, .status button.lnk { color: var(--text-dim); background: none; border: 0; cursor: pointer; padding: 0; font-size: 12px; }
 .status button.lnk:hover { color: var(--accent); }
+.status button.lnk.donate { display: inline-flex; align-items: center; gap: 4px; margin-right: 14px; color: #ff6b6b; }
+.status button.lnk.donate .ico { width: 13px; height: 13px; }
+.status button.lnk.donate:hover { color: #ff8e8e; }
 
 /* ------------------------------------------------------------ drop overlay and toasts */
 .drop-overlay {
