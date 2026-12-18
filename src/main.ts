@@ -27,7 +27,7 @@ import { fileIcon, ui } from "./icons";
 import { JobPanel } from "./jobs";
 import { updateApp, type UpdateHooks } from "./updater";
 import { archiveInfoDialog, benchmarkDialog, checksumDialog, convertDialog, healthDialog, protectDialog, renameDialog, scanDialog } from "./tools";
-import { applyTheme, BUILTIN_THEMES, customThemes, loadCustomThemes } from "./themes";
+import { applyTheme, loadCustomThemes } from "./themes";
 import { $, baseName, debounce, dirName, formatSize, h, plural } from "./util";
 import appIcon from "./assets/app-icon.png";
 
@@ -86,7 +86,6 @@ toolbarButton("#btn-add", ui.add, "Add", () => void addFlow());
 toolbarButton("#btn-test", ui.test, "Test", () => void testFlow());
 toolbarButton("#btn-delete", ui.trash, "Delete", () => void deleteFlow(list.selected()));
 toolbarButton("#btn-tools", ui.tools, "Tools", () => showToolsMenu($("#btn-tools")));
-iconButton("#btn-theme", ui.theme, () => showThemeMenu($("#btn-theme")));
 iconButton("#btn-settings", ui.settings, () => void openSettings());
 iconButton("#btn-about", ui.info, () => aboutDialog(info, () => void updateApp(updateHooks, true)));
 iconButton("#btn-up", ui.up, () => goUp());
@@ -626,28 +625,6 @@ function showContextMenu(ev: MouseEvent, items: Entry[]): void {
     );
   }
   menu(ev.clientX, ev.clientY, entries);
-}
-
-async function setTheme(id: string): Promise<void> {
-  applyTheme(id);
-  settings = await api.saveSettings({ ...settings, theme: id });
-}
-
-async function showThemeMenu(anchor: HTMLElement): Promise<void> {
-  await loadCustomThemes();
-  const r = anchor.getBoundingClientRect();
-  const items: MenuItem[] = BUILTIN_THEMES.map((t) => ({
-    label: t.name,
-    swatch: t.swatch[2],
-    on: settings.theme === t.id,
-    run: () => void setTheme(t.id),
-  }));
-  const custom = customThemes();
-  if (custom.length) {
-    items.push("sep", ...custom.map((t) => ({ label: t.name, icon: ui.theme, on: settings.theme === t.id, run: () => void setTheme(t.id) })));
-  }
-  items.push("sep", { label: "More theme options…", icon: ui.settings, run: () => void openSettings() });
-  menu(r.right - 220, r.bottom + 6, items);
 }
 
 async function openSettings(): Promise<void> {
