@@ -392,6 +392,43 @@ pub fn add(
     cancel: &CancelToken,
     on_progress: ProgressFn,
 ) -> EngineResult<()> {
+    add_with(dest, cwd, sources, args, &[], cancel, on_progress)
+}
+
+/// Adds the files named in a UTF-8 list file (one path per line, relative
+/// to `cwd`). 7-Zip only reads `@list` before any "--", so the archive path
+/// must be absolute here, which also keeps it from looking like a switch.
+pub fn add_list(dest: &Path, cwd: &Path, list: &Path, args: &CreateArgs, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
+    if !dest.is_absolute() || !list.is_absolute() {
+        return Err(EngineError::Failed("Internal error: list adds need absolute paths.".into()));
+    }
+    add_impl(dest, cwd, &[], args, &["-scsUTF-8".into()], Some(list), cancel, on_progress)
+}
+
+/// Like [`add`], with extra 7-Zip switches (such as exclusions or a list file charset).
+pub fn add_with(
+    dest: &Path,
+    cwd: &Path,
+    sources: &[String],
+    args: &CreateArgs,
+    extra: &[String],
+    cancel: &CancelToken,
+    on_progress: ProgressFn,
+) -> EngineResult<()> {
+    add_impl(dest, cwd, sources, args, extra, None, cancel, on_progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_impl(
+    dest: &Path,
+    cwd: &Path,
+    sources: &[String],
+    args: &CreateArgs,
+    extra: &[String],
+    list: Option<&Path>,
+    cancel: &CancelToken,
+    on_progress: ProgressFn,
+) -> EngineResult<()> {
     let t = match args.format {
         CreateFormat::SevenZ => "-t7z",
         CreateFormat::Zip => "-tzip",
@@ -422,7 +459,14 @@ pub fn add(
         }
         c.arg(format!("-sfx{}", sfx_module()?.display()));
     }
-    c.arg("--").arg(dest);
+    // Case-insensitive matching, so "-xr!*.mp4" also skips "CLIP.MP4".
+    c.arg("-ssc-");
+    c.args(extra);
+    if let Some(list) = list {
+        c.arg(dest).arg(format!("@{}", list.display()));
+    } else {
+        c.arg("--").arg(dest);
+    }
     for s in sources {
         c.arg(s);
     }
