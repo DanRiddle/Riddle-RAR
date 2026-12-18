@@ -138,10 +138,13 @@ pub fn list(archive: &Path, password: Option<&str>) -> EngineResult<Listing> {
     let out = c.output()?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    if !out.status.success() && out.status.code() != Some(1) {
+    let failed = !out.status.success() && out.status.code() != Some(1);
+    let mut listing = parse_slt(&stdout);
+    // A damaged or cut-off archive still lists what can be read; show that
+    // with a warning instead of refusing to open it.
+    if failed && (listing.entries.is_empty() || listing.problems.is_empty()) {
         return Err(classify_failure(out.status.code(), &format!("{stdout}\n{stderr}")));
     }
-    let mut listing = parse_slt(&stdout);
     listing.path = archive.to_string_lossy().to_string();
     if listing.physical_size == 0 {
         listing.physical_size = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
@@ -155,6 +158,34 @@ fn parse_kv(line: &str) -> Option<(&str, &str)> {
 }
 
 /// Parses `7z l -slt` output.
+/// Turns 7-Zip's archive warnings into sentences for the user.
+fn explain_problems(raw: &[String], tail_size: u64) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for r in raw {
+        let l = r.to_lowercase();
+        let msg = if l.contains("data after the end") {
+            let gb = tail_size as f64 / 1e9;
+            if tail_size >= 1_000_000 {
+                format!("Only part of this file is a readable archive. {gb:.2} GB after it can't be read, so files may be missing. The download is probably incomplete or damaged.")
+            } else {
+                "There is extra data after the end of the archive. Some files may be missing.".to_string()
+            }
+        } else if l.contains("unexpected end") {
+            "The archive ends too early, so the last files are missing. The download is probably incomplete.".to_string()
+        } else if l.contains("headers error") || l.contains("crc failed") || l.contains("data error") {
+            format!("The archive is damaged ({r}). Some files may not extract correctly.")
+        } else if l.contains("is not archive") || l.contains("can not open") {
+            continue;
+        } else {
+            format!("7-Zip reported: {r}")
+        };
+        if !out.contains(&msg) {
+            out.push(msg);
+        }
+    }
+    out
+}
+
 pub fn parse_slt(text: &str) -> Listing {
     let mut listing = Listing {
         path: String::new(),
@@ -165,9 +196,13 @@ pub fn parse_slt(text: &str) -> Listing {
         can_modify: false,
         comment: None,
         has_recovery: false,
+        problems: Vec::new(),
         entries: Vec::new(),
     };
     let mut in_entries = false;
+    // Inside an "ERRORS:" or "WARNINGS:" block of the archive header.
+    let mut in_problems = false;
+    let mut tail_size: u64 = 0;
     let mut cur: Vec<(String, String)> = Vec::new();
 
     let flush = |cur: &mut Vec<(String, String)>, entries: &mut Vec<Entry>| {
@@ -204,12 +239,23 @@ pub fn parse_slt(text: &str) -> Listing {
             continue;
         }
         if !in_entries {
+            let t = line.trim();
+            if t == "ERRORS:" || t == "WARNINGS:" {
+                in_problems = true;
+                continue;
+            }
+            if in_problems && parse_kv(line).is_none() && !t.is_empty() {
+                listing.problems.push(t.to_string());
+                continue;
+            }
+            in_problems = false;
             if let Some((k, v)) = parse_kv(line) {
                 match k {
                     "Type" if listing.format.is_empty() => listing.format = v.to_lowercase(),
                     "Method" if listing.method.is_none() && !v.is_empty() => listing.method = Some(v.to_string()),
                     "Solid" => listing.solid = v == "+",
                     "Physical Size" => listing.physical_size = v.parse().unwrap_or(0),
+                    "Tail Size" => tail_size = v.parse().unwrap_or(0),
                     "Comment" if !v.is_empty() => listing.comment = Some(v.to_string()),
                     _ => {}
                 }
@@ -231,6 +277,7 @@ pub fn parse_slt(text: &str) -> Listing {
         }
     }
     add_implicit_dirs(&mut listing.entries);
+    listing.problems = explain_problems(&listing.problems, tail_size);
     listing.can_modify = matches!(listing.format.as_str(), "7z" | "zip" | "tar");
     listing
 }
@@ -392,6 +439,43 @@ pub fn add(
     cancel: &CancelToken,
     on_progress: ProgressFn,
 ) -> EngineResult<()> {
+    add_with(dest, cwd, sources, args, &[], cancel, on_progress)
+}
+
+/// Adds the files named in a UTF-8 list file (one path per line, relative
+/// to `cwd`). 7-Zip only reads `@list` before any "--", so the archive path
+/// must be absolute here, which also keeps it from looking like a switch.
+pub fn add_list(dest: &Path, cwd: &Path, list: &Path, args: &CreateArgs, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
+    if !dest.is_absolute() || !list.is_absolute() {
+        return Err(EngineError::Failed("Internal error: list adds need absolute paths.".into()));
+    }
+    add_impl(dest, cwd, &[], args, &["-scsUTF-8".into()], Some(list), cancel, on_progress)
+}
+
+/// Like [`add`], with extra 7-Zip switches (such as exclusions or a list file charset).
+pub fn add_with(
+    dest: &Path,
+    cwd: &Path,
+    sources: &[String],
+    args: &CreateArgs,
+    extra: &[String],
+    cancel: &CancelToken,
+    on_progress: ProgressFn,
+) -> EngineResult<()> {
+    add_impl(dest, cwd, sources, args, extra, None, cancel, on_progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_impl(
+    dest: &Path,
+    cwd: &Path,
+    sources: &[String],
+    args: &CreateArgs,
+    extra: &[String],
+    list: Option<&Path>,
+    cancel: &CancelToken,
+    on_progress: ProgressFn,
+) -> EngineResult<()> {
     let t = match args.format {
         CreateFormat::SevenZ => "-t7z",
         CreateFormat::Zip => "-tzip",
@@ -422,7 +506,14 @@ pub fn add(
         }
         c.arg(format!("-sfx{}", sfx_module()?.display()));
     }
-    c.arg("--").arg(dest);
+    // Case-insensitive name matching, as Windows itself does.
+    c.arg("-ssc-");
+    c.args(extra);
+    if let Some(list) = list {
+        c.arg(dest).arg(format!("@{}", list.display()));
+    } else {
+        c.arg("--").arg(dest);
+    }
     for s in sources {
         c.arg(s);
     }

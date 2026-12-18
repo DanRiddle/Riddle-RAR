@@ -2,6 +2,7 @@
 //! backend handles a file, so a backend can be replaced without touching the UI.
 
 pub mod batch;
+pub mod content;
 pub mod defender;
 pub mod model;
 pub mod recovery;
@@ -215,11 +216,79 @@ pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn
         encrypt_names: req.encrypt_names,
         volume_size: req.volume_size,
     };
-    let result = sevenzip::add(req.dest, &cwd, &names, &args, cancel, on_progress);
+    let result = if worth_splitting(req, &cwd) {
+        create_split(req.dest, &cwd, &names, &args, cancel, on_progress)
+    } else {
+        sevenzip::add(req.dest, &cwd, &names, &args, cancel, on_progress)
+    };
     if result.is_err() {
         let _ = std::fs::remove_file(req.dest);
     }
     result
+}
+
+/// Below this much already-compressed data a second pass isn't worth it.
+const SPLIT_MIN_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Two passes need an archive that can be updated (no volumes, no SFX), a
+/// level that compresses, and sources named relative to one folder.
+fn worth_splitting(req: &CreateRequest, cwd: &Path) -> bool {
+    matches!(req.format, CreateFormat::SevenZ | CreateFormat::Zip)
+        && req.level != Level::Store
+        && !req.sfx
+        && req.volume_size.is_none()
+        && req.sources.iter().all(|s| s.parent() == Some(cwd))
+}
+
+/// Videos, photos, music and archives barely shrink but take most of the
+/// time to compress. Compress everything else first, then add those files
+/// stored as they are. On a folder of videos this is about 5 times faster
+/// than compressing everything, at practically the same size.
+fn create_split(
+    dest: &Path,
+    cwd: &Path,
+    names: &[String],
+    args: &sevenzip::CreateArgs,
+    cancel: &CancelToken,
+    on_progress: ProgressFn,
+) -> EngineResult<()> {
+    let plan = content::split(cwd, names);
+    if plan.stored_bytes < SPLIT_MIN_BYTES {
+        return sevenzip::add(dest, cwd, names, args, cancel, on_progress);
+    }
+    // Compressing is slower per byte than storing; weigh the passes for a
+    // smoother progress bar.
+    let work_first = plan.other_bytes as f32 * 4.0;
+    let first_share = if plan.other_files == 0 { 0.0 } else { work_first / (work_first + plan.stored_bytes as f32) };
+    // Both passes name the stored files exactly, one path per line. Wildcards
+    // such as "*.zip" would also match a folder called "old backup.zip" and
+    // silently leave out everything inside it.
+    let list = unique_dir(&std::env::temp_dir(), "riddlerar-list").with_extension("txt");
+    std::fs::write(&list, plan.stored.join("\n"))?;
+    let r = (|| {
+        if plan.other_files > 0 {
+            let mut progress = |p: Progress| on_progress(Progress { percent: p.percent * first_share, current: p.current });
+            let exclude = ["-scsUTF-8".to_string(), format!("-x@{}", list.display())];
+            sevenzip::add_with(dest, cwd, names, args, &exclude, cancel, &mut progress)?;
+        }
+        cancel.check()?;
+        let stored = sevenzip::CreateArgs { level: Level::Store, ..*args };
+        let mut progress = |p: Progress| {
+            on_progress(Progress { percent: first_share * 100.0 + p.percent * (1.0 - first_share), current: p.current })
+        };
+        sevenzip::add_list(dest, cwd, &list, &stored, cancel, &mut progress)
+    })();
+    let _ = std::fs::remove_file(&list);
+    r?;
+    // Never report success for an archive that is missing files.
+    let expected = plan.other_files + plan.stored.len() as u64;
+    let got = sevenzip::list(dest, args.password)?.entries.iter().filter(|e| !e.is_dir).count() as u64;
+    if got != expected {
+        return Err(EngineError::Failed(format!(
+            "The archive has {got} files but {expected} were selected, so it was not kept. Check that every file can be read (none open in another program) and try again."
+        )));
+    }
+    Ok(())
 }
 
 /// Sources that share a parent folder are passed by name from that folder, so
@@ -507,6 +576,113 @@ mod tests {
     fn smart_target_avoids_double_folder() {
         assert_eq!(smart_target(Path::new("/d/x.zip"), true), Path::new("/d"));
         assert_eq!(smart_target(Path::new("/d/x.zip"), false), Path::new("/d/x"));
+    }
+
+    /// An archive with unreadable data after it, or one cut short, still
+    /// opens, with a warning saying files may be missing.
+    #[test]
+    fn incomplete_archives_open_with_a_warning() {
+        if sevenzip::engine().is_err() {
+            eprintln!("7-Zip not found, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        for i in 0..4 {
+            std::fs::write(src.join(format!("f{i}.bin")), vec![i as u8; 300_000]).unwrap();
+        }
+        let good = dir.path().join("good.zip");
+        let sources = vec![src.clone()];
+        let req = CreateRequest {
+            dest: &good,
+            sources: &sources,
+            format: CreateFormat::Zip,
+            level: Level::Store,
+            password: None,
+            encrypt_names: false,
+            volume_size: None,
+            sfx: false,
+        };
+        create(&req, &CancelToken::default(), &mut |_| {}).unwrap();
+        let bytes = std::fs::read(&good).unwrap();
+        assert!(list(&good, None).unwrap().problems.is_empty());
+
+        let padded = dir.path().join("padded.zip");
+        let mut p = bytes.clone();
+        p.extend_from_slice(&vec![0u8; 2_000_000]);
+        std::fs::write(&padded, p).unwrap();
+        let l = list(&padded, None).unwrap();
+        assert_eq!(l.problems.len(), 1, "{:?}", l.problems);
+        assert!(l.problems[0].contains("can't be read"), "{:?}", l.problems);
+
+        let cut = dir.path().join("cut.zip");
+        std::fs::write(&cut, &bytes[..bytes.len() * 2 / 3]).unwrap();
+        let l = list(&cut, None).unwrap();
+        assert!(!l.entries.is_empty());
+        assert!(l.problems.iter().any(|p| p.contains("ends too early")), "{:?}", l.problems);
+    }
+
+    /// Videos are stored, text is compressed, and every file arrives.
+    #[test]
+    fn media_is_stored_and_the_rest_compressed() {
+        if sevenzip::engine().is_err() {
+            eprintln!("7-Zip not found, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("Vids");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        // Pseudo-random bytes, like real video: they don't compress.
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let noise: Vec<u8> = (0..20 * 1024 * 1024)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        std::fs::write(src.join("sub/Clip.MP4"), &noise).unwrap();
+        std::fs::write(src.join("notes.txt"), "hello ".repeat(10_000)).unwrap();
+        // A folder named like an archive must not be skipped with its contents.
+        std::fs::create_dir_all(src.join("old backup.zip/inner")).unwrap();
+        std::fs::write(src.join("old backup.zip/inner/readme.txt"), "keep me").unwrap();
+        std::fs::write(src.join("app.ts"), "export const x = 1;\n".repeat(500)).unwrap();
+        let cancel = CancelToken::default();
+        for (format, ext) in [(CreateFormat::SevenZ, "7z"), (CreateFormat::Zip, "zip")] {
+            let arc = dir.path().join(format!("v.{ext}"));
+            let sources = vec![src.clone()];
+            let req = CreateRequest {
+                dest: &arc,
+                sources: &sources,
+                format,
+                level: Level::Balanced,
+                password: Some("pw"),
+                encrypt_names: true,
+                volume_size: None,
+                sfx: false,
+            };
+            let mut last = 0.0f32;
+            create(&req, &cancel, &mut |p| last = last.max(p.percent)).unwrap();
+            assert!(last <= 100.0);
+            let listing = list(&arc, Some("pw")).unwrap();
+            let get = |p: &str| listing.entries.iter().find(|e| e.path == p).unwrap_or_else(|| panic!("{p} missing in {ext}"));
+            let clip = get("Vids/sub/Clip.MP4");
+            let notes = get("Vids/notes.txt");
+            get("Vids/old backup.zip/inner/readme.txt");
+            get("Vids/app.ts");
+            let m = |e: &Entry| e.method.clone().unwrap_or_default();
+            assert!(m(clip).contains("Copy") || m(clip).contains("Store"), "{ext}: clip method {}", m(clip));
+            assert!(!m(notes).contains("Copy") && !m(notes).contains("Store"), "{ext}: notes method {}", m(notes));
+            if format == CreateFormat::SevenZ {
+                // Names stay hidden after the second pass.
+                assert!(matches!(list(&arc, None), Err(EngineError::PasswordRequired)));
+            }
+            let out = dir.path().join(format!("out-{ext}"));
+            extract(&arc, &out, &[], "", Some("pw"), Overwrite::Overwrite, &cancel, &mut |_| {}).unwrap();
+            assert_eq!(std::fs::read(out.join("Vids/sub/Clip.MP4")).unwrap(), noise);
+        }
     }
 
     /// Full round trip through the real 7-Zip engine. Skipped when no engine is

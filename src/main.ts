@@ -155,6 +155,8 @@ async function pickAndOpen(): Promise<void> {
   if (typeof p === "string") await openArchive(p);
 }
 
+const warnedProblems = new Set<string>();
+
 async function openArchive(path: string, keepDir = false): Promise<void> {
   let password = passwords.get(path) ?? null;
   let wrong = false;
@@ -163,6 +165,11 @@ async function openArchive(path: string, keepDir = false): Promise<void> {
       setStatus(`Opening ${baseName(path)}…`);
       const listing = await api.openArchive(path, password);
       passwordWorked(path, password);
+      // Say it once per archive, not on every reload.
+      if (listing.problems.length && !warnedProblems.has(path)) {
+        warnedProblems.add(path);
+        toast(`${baseName(path)}: ${listing.problems.join(" ")}`, "error", 15000);
+      }
       const prevDir = cwd;
       model = new ArchiveModel(listing);
       list.setModel(model);
@@ -279,6 +286,13 @@ function renderChips(): void {
     out.push(c);
   }
   if (!l.canModify) out.push(h("span", { class: "chip", title: "This format can be opened and extracted, not changed" }, "Read-only"));
+  if (l.problems.length) {
+    const c = h("button", { class: "chip warn", type: "button", title: l.problems.join("\n") });
+    c.innerHTML = ui.info;
+    c.append("Incomplete or damaged");
+    c.addEventListener("click", () => toast(l.problems.join(" "), "error", 15000));
+    out.unshift(c);
+  }
   chips.replaceChildren(...out);
 }
 

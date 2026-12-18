@@ -1,7 +1,7 @@
 {
   "name": "riddle-rar",
   "private": true,
-  "version": "2.2.0",
+  "version": "2.2.1",
   "description": "Riddle-RAR: a free, open-source, modern archive manager for Windows",
   "license": "MIT",
   "type": "module",

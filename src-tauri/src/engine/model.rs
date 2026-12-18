@@ -36,6 +36,9 @@ pub struct Listing {
     pub comment: Option<String>,
     /// True when a `.rrec` recovery file sits next to the archive.
     pub has_recovery: bool,
+    /// Problems 7-Zip reported while reading, such as an incomplete download
+    /// or unreadable data after the end. Empty when the archive looks fine.
+    pub problems: Vec<String>,
     pub entries: Vec<Entry>,
 }
 

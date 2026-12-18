@@ -124,6 +124,7 @@ pub fn list(archive: &Path) -> EngineResult<Listing> {
         can_modify: false,
         comment: None,
         has_recovery: false,
+        problems: Vec::new(),
         entries,
     })
 }

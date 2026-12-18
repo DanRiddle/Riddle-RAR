@@ -80,6 +80,9 @@ export function archiveInfoDialog(model: ArchiveModel, encrypted: boolean): void
         ["Recovery data", l.hasRecovery ? "Yes, damage can be repaired (Tools > Check and repair)" : "None (Tools > Protect adds it)"],
         ["Can be changed", l.canModify ? "Yes" : "No, this format can only be opened and extracted"],
       ]),
+      l.problems.length
+        ? h("div", { class: "field" }, h("span", { class: "label" }, "Problems"), h("div", { class: "comment-box" }, l.problems.join("\n\n")))
+        : null,
       l.comment ? h("div", { class: "field" }, h("span", { class: "label" }, "Comment"), h("div", { class: "comment-box" }, l.comment)) : null,
     ],
     true,
