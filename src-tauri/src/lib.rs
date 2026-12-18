@@ -464,6 +464,9 @@ struct PreviewData {
     note: Option<String>,
 }
 
+static PREVIEW: Mutex<Option<CancelToken>> = Mutex::new(None);
+static PREVIEW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 const PREVIEW_MAX: u64 = 40 * 1024 * 1024;
 const TEXT_MAX: usize = 256 * 1024;
 
@@ -510,14 +513,20 @@ async fn preview_file(archive: String, entry: String, size: u64, password: Optio
         if size > PREVIEW_MAX {
             return Ok(none("Too large to preview. Double-click to open it."));
         }
-        let dest = temp_root().join(format!("preview-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dest);
+        // Only the newest preview matters: stop the one before it, which in a
+        // big solid archive may still be decoding.
         let cancel = CancelToken::default();
-        let parent = entry.rfind('/').map(|i| entry[..i].to_string()).unwrap_or_default();
-        engine::extract(Path::new(&archive), &dest, std::slice::from_ref(&entry), &parent, pw(&password), Overwrite::Overwrite, &cancel, &mut |_| {})?;
-        let file = dest.join(file_name(&entry));
-        let data = std::fs::read(&file)?;
+        if let Some(old) = PREVIEW.lock().expect("preview poisoned").replace(cancel.clone()) {
+            old.cancel();
+        }
+        let n = PREVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dest = temp_root().join(format!("preview-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dest);
+        let parent = entry.rfind('/').map(|i| entry[..i].to_string()).unwrap_or_default();
+        let extracted = engine::extract(Path::new(&archive), &dest, std::slice::from_ref(&entry), &parent, pw(&password), Overwrite::Overwrite, &cancel, &mut |_| {});
+        let data = extracted.and_then(|()| Ok(std::fs::read(dest.join(file_name(&entry)))?));
+        let _ = std::fs::remove_dir_all(&dest);
+        let data = data?;
         if let Some(mime) = image_mime(&entry) {
             return Ok(PreviewData { kind: "image".into(), data_url: Some(format!("data:{mime};base64,{}", base64(&data))), text: None, truncated: false, note: None });
         }
@@ -638,6 +647,64 @@ async fn extract_temp(archive: String, items: Vec<String>, base: String, passwor
             .collect())
     })
     .await
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TempChanged {
+    path: String,
+}
+
+/// Files opened from archives that are being watched for edits.
+static WATCHED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// Watches a file that was opened from an archive. When the app that opened
+/// it saves a change, the UI gets `temp-file-changed` and offers to put the
+/// file back into the archive. Watching stops when the file is deleted or
+/// after 24 hours.
+#[tauri::command]
+fn watch_temp_file(app: AppHandle, path: String) {
+    let file = PathBuf::from(&path);
+    {
+        let mut w = WATCHED.lock().expect("watch list poisoned");
+        if w.contains(&file) {
+            return;
+        }
+        w.push(file.clone());
+    }
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let mut last = stamp(&file);
+        // A change is reported once the file has stopped changing for a
+        // moment, so a program that saves in several writes is reported once.
+        let mut pending: Option<(std::time::SystemTime, u64)> = None;
+        while last.is_some() && started.elapsed() < std::time::Duration::from_secs(24 * 3600) {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            let now = stamp(&file);
+            if now.is_none() {
+                // Some editors save by deleting and re-creating the file.
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                if stamp(&file).is_none() {
+                    break;
+                }
+                continue;
+            }
+            if now != last {
+                pending = now;
+                last = now;
+                continue;
+            }
+            if pending.take().is_some() {
+                let _ = app.emit("temp-file-changed", TempChanged { path: path.clone() });
+            }
+        }
+        WATCHED.lock().expect("watch list poisoned").retain(|p| p != &file);
+    });
 }
 
 /// Small picture shown under the cursor while dragging files out.
@@ -787,6 +854,7 @@ pub fn run() {
             cancel_job,
             extract_temp,
             drag_icon_path,
+            watch_temp_file,
         ])
         .run(tauri::generate_context!())
         .expect("error while running Riddle RAR");

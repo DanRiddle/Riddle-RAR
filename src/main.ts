@@ -333,6 +333,38 @@ searchInput.addEventListener("keydown", (e) => {
 });
 
 /** Double-click or Enter: open a folder, open a nested archive, or open a file with its app. */
+/** Files opened from an archive, by their temp path, so saved edits can go back in. */
+const editedFiles = new Map<string, { archive: string; entry: string }>();
+/** Temp files whose "update the archive?" question is on screen. */
+const askingAboutEdit = new Set<string>();
+
+async function tempFileChanged(path: string): Promise<void> {
+  const edit = editedFiles.get(path);
+  if (!edit || askingAboutEdit.has(path)) return;
+  askingAboutEdit.add(path);
+  try {
+    const name = baseName(edit.entry);
+    const what = await choose(
+      "Update the archive?",
+      `${name} was changed after you opened it from ${baseName(edit.archive)}. Put the changed file back into the archive?`,
+      [
+        { value: "no", label: "Not now" },
+        { value: "yes", label: "Update archive", primary: true },
+      ],
+    );
+    if (what !== "yes") return;
+    const { archive } = edit;
+    const run = (pw: string | null) => api.startAdd(archive, [path], parentOf(edit.entry), pw);
+    const id = await run(passwords.get(archive) ?? null);
+    retryWithPassword.set(id, { archive, run });
+    updatedEdits.set(id, name);
+  } finally {
+    askingAboutEdit.delete(path);
+  }
+}
+/** Add jobs that put an edited file back, for a clearer message when done. */
+const updatedEdits = new Map<number, string>();
+
 async function openEntry(e: Entry): Promise<void> {
   if (!model) return;
   if (e.isDir) return navigate(e.path);
@@ -341,7 +373,13 @@ async function openEntry(e: Entry): Promise<void> {
     const archive = model.listing.path;
     const [path] = await withPassword(archive, (pw) => api.extractTemp(archive, [e.path], parentOf(e.path), pw));
     if (looksLikeArchive(path)) await openArchive(path);
-    else openInSystem(path);
+    else {
+      openInSystem(path);
+      if (model.listing.canModify) {
+        editedFiles.set(path, { archive, entry: e.path });
+        void api.watchTempFile(path);
+      }
+    }
     updateStatus();
   } catch (err) {
     if (!(isCmdError(err) && err.kind === "cancelled")) toast(`Couldn't open ${baseName(e.path)}: ${errorText(err)}`, "error");
@@ -502,6 +540,8 @@ async function jobFinished(ev: JobEvent): Promise<void> {
       passwords.set(archive, pw);
       const id = await retry.run(pw);
       retryWithPassword.set(id, retry);
+      const edited = updatedEdits.get(ev.id);
+      if (edited) updatedEdits.set(id, edited);
       if (wantOpen) openWhenDone.add(id);
     }
     return;
@@ -514,6 +554,9 @@ async function jobFinished(ev: JobEvent): Promise<void> {
   if (ev.state === "done") {
     if (ev.kind === "batch-extract" && ev.result) batchReportDialog("extract", ev.result as BatchReport, openInSystem);
     if (ev.kind === "batch-test" && ev.result) batchReportDialog("test", ev.result as BatchReport, openInSystem);
+    const edited = updatedEdits.get(ev.id);
+    updatedEdits.delete(ev.id);
+    if (edited) toast(`Updated ${edited} in the archive.`, "ok");
     if (ev.kind === "test") toast(`${ev.title.replace(/^Testing /, "")} is OK. No errors found.`, "ok");
     if (ev.kind === "extract" && wantOpen && ev.output) openInSystem(ev.output);
     if (ev.kind === "create" && ev.output) toast(`Created ${baseName(ev.output)}`, "ok");
@@ -1090,6 +1133,7 @@ async function boot(): Promise<void> {
     if (!i.enginePath) toast("The 7-Zip engine is missing, so archives can't be opened. Reinstall Riddle RAR.", "error", 15000);
   });
   void listen<ShellRequest>("external-request", (e) => queueRequest(e.payload));
+  void listen<{ path: string }>("temp-file-changed", (e) => void tempFileChanged(e.payload.path));
   const startup = await api.takeStartupRequest();
   if (startup) queueRequest(startup);
   // Give an Explorer action a moment to open its archive or start its job, so

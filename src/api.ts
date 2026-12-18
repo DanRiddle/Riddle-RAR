@@ -243,6 +243,8 @@ export const api = {
   extractTemp: (archive: string, items: string[], base: string, password: string | null) =>
     invoke<string[]>("extract_temp", { archive, items, base, password }),
   dragIconPath: () => invoke<string>("drag_icon_path"),
+  /** Reports `temp-file-changed` when a file opened from an archive is saved. */
+  watchTempFile: (path: string) => invoke<void>("watch_temp_file", { path }),
 };
 
 export const FORMAT_EXT: Record<CreateFormat, string> = {
