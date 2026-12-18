@@ -25,7 +25,7 @@ export interface Listing {
   canModify: boolean;
   /** Archive comment (ZIP and RAR), if any. */
   comment: string | null;
-  /** A Riddle-RAR recovery file (.rrec) sits next to the archive. */
+  /** A Riddle RAR recovery file (.rrec) sits next to the archive. */
   hasRecovery: boolean;
   entries: Entry[];
 }
@@ -44,9 +44,43 @@ export interface Settings {
   showPreview: boolean;
   recoveryPercent: number;
   autoUpdate: boolean;
+  /** Try saved passwords before asking when an archive is locked. */
+  trySavedPasswords: boolean;
+  profiles: Profile[];
 }
 
-/** What Riddle-RAR was started to do, from a double-click or the Explorer menu. */
+/** A named set of Create dialog choices. */
+export interface Profile {
+  name: string;
+  format: CreateFormat;
+  level: Level;
+  encryptNames: boolean;
+  volumeSize: number | null;
+  sfx: boolean;
+  /** Open the password box when this profile is picked. */
+  askPassword: boolean;
+}
+
+export interface SavedPassword {
+  label: string;
+  password: string;
+}
+
+export interface BatchItem {
+  archive: string;
+  ok: boolean;
+  output: string | null;
+  error: string | null;
+  usedSavedPassword: boolean;
+}
+
+export interface BatchReport {
+  items: BatchItem[];
+  ok: number;
+  failed: number;
+}
+
+/** What Riddle RAR was started to do, from a double-click or the Explorer menu. */
 export interface ShellRequest {
   action: "open" | "add" | "zip" | "7z" | "extract-here" | "extract-to" | "extract" | "scan";
   paths: string[];
@@ -108,13 +142,15 @@ export interface AppInfo {
   configDir: string;
   themesDir: string;
   platform: string;
+  /** Running from a portable folder (portable.txt next to the exe). */
+  portable: boolean;
 }
 
 export interface JobEvent {
   id: number;
   kind:
     | "extract" | "create" | "add" | "delete" | "test" | "rename" | "protect" | "verify"
-    | "repair" | "scan" | "convert" | "sfx" | "checksum" | "benchmark";
+    | "repair" | "scan" | "convert" | "sfx" | "checksum" | "benchmark" | "batch-extract" | "batch-test";
   title: string;
   state: "running" | "done" | "failed" | "cancelled";
   percent: number;
@@ -123,7 +159,7 @@ export interface JobEvent {
   errorKind: string | null;
   output: string | null;
   archive: string | null;
-  /** Report from scan, verify, checksum and benchmark jobs. */
+  /** Report from scan, verify, checksum, benchmark and batch jobs. */
   result: unknown;
 }
 
@@ -151,6 +187,16 @@ export const api = {
   saveSettings: (value: Settings) => invoke<Settings>("save_settings", { value }),
   forgetRecent: (path: string | null) => invoke<Settings>("forget_recent", { path }),
   customThemes: () => invoke<CustomTheme[]>("custom_themes"),
+  defaultProfiles: () => invoke<Profile[]>("default_profiles"),
+  getSavedPasswords: () => invoke<SavedPassword[]>("get_saved_passwords"),
+  setSavedPasswords: (list: SavedPassword[]) => invoke<SavedPassword[]>("set_saved_passwords", { list }),
+  rememberPassword: (password: string, label: string | null = null) => invoke<void>("remember_password", { password, label }),
+  /** A saved password that opens the archive, or null. */
+  findSavedPassword: (archive: string) => invoke<string | null>("find_saved_password", { archive }),
+  /** `dest` null extracts each archive next to itself. */
+  startBatchExtract: (archives: string[], dest: string | null, overwrite: Overwrite) =>
+    invoke<number>("start_batch_extract", { archives, dest, overwrite }),
+  startBatchTest: (archives: string[]) => invoke<number>("start_batch_test", { archives }),
   openArchive: (path: string, password: string | null) => invoke<Listing>("open_archive", { path, password }),
   pathKind: (path: string) => invoke<{ exists: boolean; isDir: boolean; size: number }>("path_kind", { path }),
   extractTarget: (archive: string, singleRoot: boolean) => invoke<string>("extract_target", { archive, singleRoot }),
@@ -197,6 +243,8 @@ export const api = {
   extractTemp: (archive: string, items: string[], base: string, password: string | null) =>
     invoke<string[]>("extract_temp", { archive, items, base, password }),
   dragIconPath: () => invoke<string>("drag_icon_path"),
+  /** Reports `temp-file-changed` when a file opened from an archive is saved. */
+  watchTempFile: (path: string) => invoke<void>("watch_temp_file", { path }),
 };
 
 export const FORMAT_EXT: Record<CreateFormat, string> = {
@@ -209,7 +257,7 @@ export const FORMAT_EXT: Record<CreateFormat, string> = {
   "tar-zst": "tar.zst",
 };
 
-/** Extensions Riddle-RAR opens as archives when dropped or launched. */
+/** Extensions Riddle RAR opens as archives when dropped or launched. */
 export const ARCHIVE_EXTS = [
   "7z", "zip", "rar", "tar", "gz", "tgz", "xz", "txz", "bz2", "tbz2", "tbz", "zst", "tzst", "zstd",
   "iso", "cab", "wim", "arj", "lzh", "lha", "lzma", "z", "cpio", "rpm", "deb", "dmg", "vhd", "vhdx",

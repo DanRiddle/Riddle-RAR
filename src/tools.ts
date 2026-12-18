@@ -1,6 +1,6 @@
 // Dialogs for the Tools menu: archive info, protect, convert, rename, and the
 // reports from virus scan, damage check, checksums and benchmark.
-import type { Benchmark, Checksums, CreateFormat, Health, Level, ScanReport, Settings } from "./api";
+import type { BatchReport, Benchmark, Checksums, CreateFormat, Health, Level, Overwrite, ScanReport, Settings } from "./api";
 import type { ArchiveModel } from "./browser";
 import { button, modal, passwordField, segmented } from "./dialogs";
 import { ui } from "./icons";
@@ -100,7 +100,7 @@ export function protectDialog(name: string, percent: number): Promise<number | n
       h(
         "p",
         { class: "hint" },
-        "Riddle-RAR saves recovery data next to the archive as a .rrec file. If the archive is later damaged (bad disk, broken download), Check and repair uses it to rebuild the lost parts. Keep the .rrec file with the archive.",
+        "Riddle RAR saves recovery data next to the archive as a .rrec file. If the archive is later damaged (bad disk, broken download), Check and repair uses it to rebuild the lost parts. Keep the .rrec file with the archive.",
       ),
       h("div", { class: "field" }, h("span", { class: "label" }, "How much recovery data"), pct.el),
       h("small", { class: "hint" }, "5% can repair about 5% of the archive being damaged, even in many places."),
@@ -184,6 +184,7 @@ export function renameDialog(oldName: string, isDir: boolean): Promise<string | 
     (close) => {
       input.addEventListener("keydown", (e) => {
         if (e.key !== "Enter") return;
+        e.preventDefault();
         const v = pick();
         if (v !== undefined) close(v);
       });
@@ -256,7 +257,7 @@ export function scanDialog(path: string, report: ScanReport): void {
   info("Threats found", [
     head("bad", ui.shield, `Microsoft Defender found threats in ${name}`, "Don't open or extract it unless you trust where it came from."),
     report.threats.length ? h("ul", { class: "threats" }, ...report.threats.map((t) => h("li", {}, t))) : null,
-    h("p", { class: "hint" }, "Riddle-RAR did not delete or move anything. Open Windows Security to quarantine or remove it."),
+    h("p", { class: "hint" }, "Riddle RAR did not delete or move anything. Open Windows Security to quarantine or remove it."),
   ]);
 }
 
@@ -288,4 +289,93 @@ export function benchmarkDialog(b: Benchmark): void {
     ]),
     h("details", { class: "advanced" }, h("summary", {}, "Full output"), h("pre", { class: "mono", style: "white-space:pre-wrap;user-select:text;margin:0" }, b.raw)),
   ]);
+}
+
+// ------------------------------------------------------------ batch
+
+export interface BatchExtractChoice {
+  /** null: each archive next to itself. */
+  dest: string | null;
+  overwrite: Overwrite;
+}
+
+export function batchExtractDialog(archives: string[], settings: Settings, pickFolder: () => Promise<string | null>): Promise<BatchExtractChoice | null> {
+  let where: "beside" | "folder" = "beside";
+  let folder: string | null = null;
+  const folderLabel = h("small", { class: "hint" }, "No folder picked yet.");
+  const pick = button("Choose folder…", "small", async () => {
+    const f = await pickFolder();
+    if (f) {
+      folder = f;
+      folderLabel.textContent = f;
+      whereSeg.set("folder");
+      where = "folder";
+    }
+  });
+  const whereSeg = segmented<"beside" | "folder">(
+    [
+      { value: "beside", label: "Next to each archive", hint: "A folder per archive" },
+      { value: "folder", label: "All into one folder", hint: "A subfolder per archive" },
+    ],
+    where,
+    (v) => {
+      where = v;
+      if (v === "folder" && !folder) void pick.click();
+    },
+  );
+  const ow = segmented<Overwrite>(
+    [
+      { value: "rename", label: "Keep both" },
+      { value: "overwrite", label: "Replace" },
+      { value: "skip", label: "Skip" },
+    ],
+    settings.overwrite,
+    () => undefined,
+  );
+  const names = archives.slice(0, 30).map((a) => h("span", { class: "chip", title: a }, baseName(a)));
+  return ask<BatchExtractChoice>(
+    `Extract ${plural(archives.length, "archive")}`,
+    () => [
+      h("div", { class: "sources" }, ...names, archives.length > 30 ? h("span", { class: "chip" }, `+${archives.length - 30} more`) : null),
+      h("div", { class: "field" }, h("span", { class: "label" }, "Where"), whereSeg.el, h("div", { style: "display:flex;gap:8px;align-items:center" }, pick, folderLabel)),
+      h("div", { class: "field" }, h("span", { class: "label" }, "When files already exist"), ow.el),
+      h("small", { class: "hint" }, "Locked archives are opened with your saved passwords. An archive that holds one main folder isn't wrapped in another."),
+    ],
+    (close) => [
+      button("Cancel", "", () => close(null)),
+      button("Extract all", "primary", () => {
+        if (where === "folder" && !folder) return void pick.click();
+        close({ dest: where === "folder" ? folder : null, overwrite: ow.get() });
+      }, ui.extract),
+    ],
+    true,
+  );
+}
+
+export function batchReportDialog(kind: "extract" | "test", report: BatchReport, openFolder: (path: string) => void): void {
+  const verb = kind === "extract" ? "extracted" : "tested OK";
+  const allOk = report.failed === 0;
+  const title = allOk
+    ? `All ${plural(report.ok, "archive")} ${verb}`
+    : `${report.ok} of ${report.items.length} ${verb}, ${report.failed} failed`;
+  const items = report.items.map((it) => {
+    const mark = h("span", { class: it.ok ? "ok" : "bad" });
+    mark.innerHTML = it.ok ? ui.check : ui.close;
+    const sub = it.ok ? (it.output ? `→ ${it.output}` : it.usedSavedPassword ? "Opened with a saved password" : "") : (it.error ?? "Failed");
+    const li = h("li", { title: it.archive }, mark, h("span", {}, baseName(it.archive)), sub ? h("small", {}, sub) : null);
+    if (it.ok && it.output) {
+      li.style.cursor = "pointer";
+      li.addEventListener("click", () => openFolder(it.output!));
+    }
+    return li;
+  });
+  info(
+    kind === "extract" ? "Batch extract finished" : "Batch test finished",
+    [
+      head(allOk ? "ok" : report.ok ? "warn" : "bad", kind === "extract" ? ui.extract : ui.test, title, allOk ? "No errors." : "The archives marked in red were skipped."),
+      h("ul", { class: "batch-list" }, ...items),
+      kind === "extract" && report.ok ? h("small", { class: "hint" }, "Click an archive to open the folder it went to.") : null,
+    ],
+    true,
+  );
 }

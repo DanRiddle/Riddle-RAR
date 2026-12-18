@@ -1,5 +1,5 @@
 //! Native backend for compressed tarballs (`.tar.gz`, `.tar.xz`, `.tar.bz2`,
-//! `.tar.zst`). 7-Zip shows these as a single nested `.tar`, so Riddle-RAR reads
+//! `.tar.zst`). 7-Zip shows these as a single nested `.tar`, so Riddle RAR reads
 //! and writes them itself to show the real file list. Compression runs
 //! multi-threaded for xz and zstd.
 

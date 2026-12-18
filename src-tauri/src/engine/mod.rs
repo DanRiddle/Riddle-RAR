@@ -1,6 +1,7 @@
 //! Archive engine facade. The UI only talks to this module; it decides which
 //! backend handles a file, so a backend can be replaced without touching the UI.
 
+pub mod batch;
 pub mod defender;
 pub mod model;
 pub mod recovery;
@@ -130,6 +131,48 @@ pub fn test(archive: &Path, password: Option<&str>, cancel: &CancelToken, on_pro
     } else {
         sevenzip::test(archive, password, cancel, on_progress)
     }
+}
+
+/// Finds which of `candidates` opens `archive`.
+///
+/// Returns `Ok(None)` when the archive needs no password, `Ok(Some(i))` with
+/// the index of the first password that works, or `PasswordRequired` when
+/// none does. Archives with encrypted names are checked by listing; others by
+/// testing their smallest encrypted file, which is quick even for big archives.
+pub fn find_password(archive: &Path, candidates: &[String], cancel: &CancelToken) -> EngineResult<Option<usize>> {
+    if tarball::detect(archive).is_some() {
+        return Ok(None);
+    }
+    let probe = match sevenzip::list(archive, None) {
+        Ok(listing) => {
+            let smallest = listing
+                .entries
+                .iter()
+                .filter(|e| e.encrypted && !e.is_dir)
+                .min_by_key(|e| e.size)
+                .map(|e| e.path.clone());
+            match smallest {
+                Some(p) => Some(p),
+                None => return Ok(None),
+            }
+        }
+        Err(EngineError::PasswordRequired) | Err(EngineError::WrongPassword) => None,
+        Err(e) => return Err(e),
+    };
+    for (i, pw) in candidates.iter().enumerate() {
+        cancel.check()?;
+        if pw.is_empty() {
+            continue;
+        }
+        let ok = match &probe {
+            None => sevenzip::list(archive, Some(pw)).is_ok(),
+            Some(entry) => sevenzip::test_items(archive, std::slice::from_ref(entry), Some(pw), cancel, &mut |_| {}).is_ok(),
+        };
+        if ok {
+            return Ok(Some(i));
+        }
+    }
+    Err(EngineError::PasswordRequired)
 }
 
 pub struct CreateRequest<'a> {

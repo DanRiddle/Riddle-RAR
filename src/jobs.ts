@@ -49,7 +49,8 @@ export class JobPanel {
     }
   }
 
-  private dismiss(id: number): void {
+  /** Removes a job card, for example a failed attempt that is being retried. */
+  dismiss(id: number): void {
     const t = this.jobs.get(id);
     if (!t) return;
     t.el.remove();

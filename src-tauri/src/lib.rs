@@ -1,7 +1,8 @@
-//! Riddle-RAR application: Tauri commands the UI calls.
+//! Riddle RAR application: Tauri commands the UI calls.
 
 pub mod engine;
 mod jobs;
+mod passwords;
 mod settings;
 mod shell;
 
@@ -37,6 +38,8 @@ type CmdResult<T> = Result<T, CmdError>;
 
 struct AppState {
     config_dir: PathBuf,
+    /// Running from a portable folder (a `portable.txt` file next to the exe).
+    portable: bool,
     settings: Mutex<Settings>,
     startup: Mutex<Option<shell::Request>>,
 }
@@ -66,12 +69,14 @@ struct AppInfo {
     config_dir: String,
     themes_dir: String,
     platform: String,
+    portable: bool,
 }
 
 #[tauri::command]
 async fn app_info(app: AppHandle) -> CmdResult<AppInfo> {
     let state = app.state::<AppState>();
     let config_dir = state.config_dir.clone();
+    let portable = state.portable;
     let version = app.package_info().version.to_string();
     blocking(move || {
         Ok(AppInfo {
@@ -81,12 +86,13 @@ async fn app_info(app: AppHandle) -> CmdResult<AppInfo> {
             themes_dir: settings::themes_dir(&config_dir).to_string_lossy().to_string(),
             config_dir: config_dir.to_string_lossy().to_string(),
             platform: std::env::consts::OS.to_string(),
+            portable,
         })
     })
     .await
 }
 
-/// What Riddle-RAR was launched to do (double-click, "Open with", or an
+/// What Riddle RAR was launched to do (double-click, "Open with", or an
 /// Explorer menu item). Later launches arrive as `external-request` events.
 #[tauri::command]
 fn take_startup_request(state: State<AppState>) -> Option<shell::Request> {
@@ -146,6 +152,60 @@ fn forget_recent(state: State<AppState>, path: Option<String>) -> CmdResult<Sett
 fn custom_themes(state: State<AppState>) -> Vec<settings::CustomTheme> {
     settings::ensure_sample_theme(&state.config_dir);
     settings::custom_themes(&state.config_dir)
+}
+
+#[tauri::command]
+fn default_profiles() -> Vec<settings::Profile> {
+    settings::builtin_profiles()
+}
+
+// ------------------------------------------------------------ saved passwords
+
+#[tauri::command]
+fn get_saved_passwords(state: State<AppState>) -> Vec<passwords::SavedPassword> {
+    passwords::load(&state.config_dir)
+}
+
+#[tauri::command]
+fn set_saved_passwords(state: State<AppState>, list: Vec<passwords::SavedPassword>) -> CmdResult<Vec<passwords::SavedPassword>> {
+    let list = passwords::normalize(list);
+    passwords::save(&state.config_dir, &list)?;
+    Ok(list)
+}
+
+#[tauri::command]
+fn remember_password(state: State<AppState>, password: String, label: Option<String>) -> CmdResult<()> {
+    if !password.is_empty() {
+        passwords::remember(&state.config_dir, &password, label.as_deref().unwrap_or(""))?;
+    }
+    Ok(())
+}
+
+/// Saved passwords to try automatically, newest first (empty when the user
+/// turned that off).
+fn saved_candidates(state: &AppState) -> Vec<String> {
+    if !state.settings.lock().expect("state poisoned").try_saved_passwords {
+        return Vec::new();
+    }
+    passwords::load(&state.config_dir).into_iter().map(|p| p.password).collect()
+}
+
+/// Looks for a saved password that opens `archive`. Returns it, or `None`
+/// when no saved password works (the UI then asks).
+#[tauri::command]
+async fn find_saved_password(app: AppHandle, archive: String) -> CmdResult<Option<String>> {
+    let candidates = saved_candidates(&app.state::<AppState>());
+    if candidates.is_empty() {
+        return Ok(None);
+    }
+    blocking(move || {
+        let cancel = CancelToken::default();
+        match engine::find_password(Path::new(&archive), &candidates, &cancel) {
+            Ok(Some(i)) => Ok(Some(candidates[i].clone())),
+            Ok(None) | Err(_) => Ok(None),
+        }
+    })
+    .await
 }
 
 // ------------------------------------------------------------ browsing
@@ -404,6 +464,9 @@ struct PreviewData {
     note: Option<String>,
 }
 
+static PREVIEW: Mutex<Option<CancelToken>> = Mutex::new(None);
+static PREVIEW_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 const PREVIEW_MAX: u64 = 40 * 1024 * 1024;
 const TEXT_MAX: usize = 256 * 1024;
 
@@ -450,14 +513,20 @@ async fn preview_file(archive: String, entry: String, size: u64, password: Optio
         if size > PREVIEW_MAX {
             return Ok(none("Too large to preview. Double-click to open it."));
         }
-        let dest = temp_root().join(format!("preview-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dest);
+        // Only the newest preview matters: stop the one before it, which in a
+        // big solid archive may still be decoding.
         let cancel = CancelToken::default();
-        let parent = entry.rfind('/').map(|i| entry[..i].to_string()).unwrap_or_default();
-        engine::extract(Path::new(&archive), &dest, std::slice::from_ref(&entry), &parent, pw(&password), Overwrite::Overwrite, &cancel, &mut |_| {})?;
-        let file = dest.join(file_name(&entry));
-        let data = std::fs::read(&file)?;
+        if let Some(old) = PREVIEW.lock().expect("preview poisoned").replace(cancel.clone()) {
+            old.cancel();
+        }
+        let n = PREVIEW_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dest = temp_root().join(format!("preview-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dest);
+        let parent = entry.rfind('/').map(|i| entry[..i].to_string()).unwrap_or_default();
+        let extracted = engine::extract(Path::new(&archive), &dest, std::slice::from_ref(&entry), &parent, pw(&password), Overwrite::Overwrite, &cancel, &mut |_| {});
+        let data = extracted.and_then(|()| Ok(std::fs::read(dest.join(file_name(&entry)))?));
+        let _ = std::fs::remove_dir_all(&dest);
+        let data = data?;
         if let Some(mime) = image_mime(&entry) {
             return Ok(PreviewData { kind: "image".into(), data_url: Some(format!("data:{mime};base64,{}", base64(&data))), text: None, truncated: false, note: None });
         }
@@ -507,6 +576,37 @@ fn start_test(app: AppHandle, archive: String, password: Option<String>) -> u64 
 }
 
 #[tauri::command]
+fn start_batch_extract(app: AppHandle, archives: Vec<String>, dest: Option<String>, overwrite: Overwrite) -> u64 {
+    let saved = saved_candidates(&app.state::<AppState>());
+    let spec = JobSpec {
+        kind: "batch-extract",
+        title: format!("Extracting {} archives", archives.len()),
+        output: dest.clone(),
+        archive: None,
+    };
+    jobs::spawn(&app, spec, move |cancel, progress| {
+        let archives: Vec<PathBuf> = archives.iter().map(PathBuf::from).collect();
+        let dest = match dest {
+            Some(d) if !d.is_empty() => engine::batch::BatchDest::Into(PathBuf::from(d)),
+            _ => engine::batch::BatchDest::Beside,
+        };
+        let report = engine::batch::extract_many(&archives, &dest, overwrite, &saved, cancel, progress)?;
+        Ok(JobDone { output: None, result: serde_json::to_value(report).ok() })
+    })
+}
+
+#[tauri::command]
+fn start_batch_test(app: AppHandle, archives: Vec<String>) -> u64 {
+    let saved = saved_candidates(&app.state::<AppState>());
+    let spec = JobSpec { kind: "batch-test", title: format!("Testing {} archives", archives.len()), output: None, archive: None };
+    jobs::spawn(&app, spec, move |cancel, progress| {
+        let archives: Vec<PathBuf> = archives.iter().map(PathBuf::from).collect();
+        let report = engine::batch::test_many(&archives, &saved, cancel, progress)?;
+        Ok(JobDone { output: None, result: serde_json::to_value(report).ok() })
+    })
+}
+
+#[tauri::command]
 fn cancel_job(jobs: State<Jobs>, id: u64) {
     jobs.cancel(id);
 }
@@ -549,6 +649,64 @@ async fn extract_temp(archive: String, items: Vec<String>, base: String, passwor
     .await
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TempChanged {
+    path: String,
+}
+
+/// Files opened from archives that are being watched for edits.
+static WATCHED: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+fn stamp(path: &Path) -> Option<(std::time::SystemTime, u64)> {
+    let m = std::fs::metadata(path).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
+/// Watches a file that was opened from an archive. When the app that opened
+/// it saves a change, the UI gets `temp-file-changed` and offers to put the
+/// file back into the archive. Watching stops when the file is deleted or
+/// after 24 hours.
+#[tauri::command]
+fn watch_temp_file(app: AppHandle, path: String) {
+    let file = PathBuf::from(&path);
+    {
+        let mut w = WATCHED.lock().expect("watch list poisoned");
+        if w.contains(&file) {
+            return;
+        }
+        w.push(file.clone());
+    }
+    std::thread::spawn(move || {
+        let started = std::time::Instant::now();
+        let mut last = stamp(&file);
+        // A change is reported once the file has stopped changing for a
+        // moment, so a program that saves in several writes is reported once.
+        let mut pending: Option<(std::time::SystemTime, u64)> = None;
+        while last.is_some() && started.elapsed() < std::time::Duration::from_secs(24 * 3600) {
+            std::thread::sleep(std::time::Duration::from_millis(1000));
+            let now = stamp(&file);
+            if now.is_none() {
+                // Some editors save by deleting and re-creating the file.
+                std::thread::sleep(std::time::Duration::from_millis(1500));
+                if stamp(&file).is_none() {
+                    break;
+                }
+                continue;
+            }
+            if now != last {
+                pending = now;
+                last = now;
+                continue;
+            }
+            if pending.take().is_some() {
+                let _ = app.emit("temp-file-changed", TempChanged { path: path.clone() });
+            }
+        }
+        WATCHED.lock().expect("watch list poisoned").retain(|p| p != &file);
+    });
+}
+
 /// Small picture shown under the cursor while dragging files out.
 #[tauri::command]
 fn drag_icon_path() -> CmdResult<String> {
@@ -585,6 +743,8 @@ fn sync_explorer_menu(state: &AppState) {
     }
     let mut s = state.settings.lock().expect("state poisoned");
     match s.explorer_menu {
+        // A portable copy leaves the PC as it found it unless asked.
+        None if state.portable => {}
         None => {
             if shell::install().is_ok() {
                 s.explorer_menu = Some(true);
@@ -596,6 +756,15 @@ fn sync_explorer_menu(state: &AppState) {
         }
         Some(false) => {}
     }
+}
+
+/// A `portable.txt` file next to the exe turns on portable mode: settings,
+/// themes and saved passwords then live in a `data` folder beside the exe, so
+/// the whole folder can go on a USB stick.
+fn portable_data_dir() -> Option<PathBuf> {
+    let exe = std::env::current_exe().ok()?;
+    let dir = exe.parent()?;
+    dir.join("portable.txt").is_file().then(|| dir.join("data"))
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -620,13 +789,17 @@ pub fn run() {
         .manage(Jobs::default())
         .setup(|app| {
             engine::sevenzip::init(app.path().resource_dir().ok());
-            let config_dir = app
-                .path()
-                .app_config_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("Riddle-RAR-config"));
+            let portable_dir = portable_data_dir();
+            let portable = portable_dir.is_some();
+            let config_dir = portable_dir.unwrap_or_else(|| {
+                app.path()
+                    .app_config_dir()
+                    .unwrap_or_else(|_| std::env::temp_dir().join("Riddle-RAR-config"))
+            });
             let s = settings::load(&config_dir);
             app.manage(AppState {
                 config_dir,
+                portable,
                 settings: Mutex::new(s),
                 startup: Mutex::new(shell::parse_args(std::env::args())),
             });
@@ -662,6 +835,13 @@ pub fn run() {
             save_settings,
             forget_recent,
             custom_themes,
+            default_profiles,
+            get_saved_passwords,
+            set_saved_passwords,
+            remember_password,
+            find_saved_password,
+            start_batch_extract,
+            start_batch_test,
             open_archive,
             path_kind,
             extract_target,
@@ -674,7 +854,8 @@ pub fn run() {
             cancel_job,
             extract_temp,
             drag_icon_path,
+            watch_temp_file,
         ])
         .run(tauri::generate_context!())
-        .expect("error while running Riddle-RAR");
+        .expect("error while running Riddle RAR");
 }

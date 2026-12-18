@@ -1,11 +1,13 @@
-<p align="center"><img src="src-tauri/icons/128x128@2x.png" width="128" alt="Riddle-RAR icon"></p>
+<p align="center"><img src="src-tauri/icons/128x128@2x.png" width="128" alt="Riddle RAR icon"></p>
 
-<h1 align="center">Riddle-RAR</h1>
+<h1 align="center">Riddle RAR</h1>
 
 <p align="center">A free, open-source archive manager for Windows. Fast, themeable and simple to use.<br>
 Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 
-![Riddle-RAR, dark theme](docs/screenshots/dark.png)
+<p align="center"><a href="https://ko-fi.com/dantheman7777"><img src="https://img.shields.io/badge/Support%20on-Ko--fi-FF5E5B?logo=ko-fi&amp;logoColor=white" alt="Support on Ko-fi"></a></p>
+
+![Riddle RAR, dark theme](docs/screenshots/dark.png)
 
 ## What it does
 
@@ -13,15 +15,31 @@ Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 - **Creates** 7z, ZIP, TAR, TAR.ZST, TAR.XZ and TAR.GZ archives with simple presets: Fast, Balanced, Smallest.
 - **Browse like a folder**, with a folder tree, breadcrumbs, sortable columns and real folder sizes.
 - **Instant search** across the whole archive.
-- **Double-click a file** to open it with its normal app. Archives inside archives open right in Riddle-RAR.
+- **Double-click a file** to open it with its normal app. Archives inside archives open right in Riddle RAR.
 - **Drag and drop:** drop an archive to open it, drop files to compress them or add them to the open archive, and drag files out to Explorer.
 - **Smart extract:** an archive with one main folder is extracted without a doubled `name\name\` folder.
 - **Background jobs** with progress, time left and cancel. The window never freezes.
 - **Passwords:** AES-256 for 7z and ZIP, optional hidden file names, password strength meter.
 - **Add, delete and test** files in 7z, ZIP and TAR archives.
-- **Split archives** into parts (100 MB, 700 MB, 2 GB, 4 GB).
+- **Split archives** into parts (25 MB, 100 MB, 700 MB, 2 GB, 4 GB).
 - **Themes:** Dark, Light, Riddle Gold, Midnight Blue, Follow Windows, plus your own.
 - No nag screens, no ads, no telemetry.
+
+### New in 2.2
+
+- **Saved passwords:** tick *Remember this password* when you unlock an archive. Next time a locked
+  archive opens, Riddle RAR quietly tries your saved passwords first and only asks if none fit.
+  On Windows the list is encrypted with your Windows account (DPAPI) and never leaves the PC.
+  Manage it in Settings > Manage saved passwords.
+- **Compression profiles:** pick a ready-made set in the Create dialog, such as *Email attachment
+  (ZIP, 25 MB parts)*, *Backup (7z, smallest)* or *Private (7z, password, hidden names)*, or save your own.
+- **Batch extract and test:** Tools > *Extract many archives…* and *Test many archives…* handle a whole
+  pile at once (next to each archive or all into one folder) and end with one summary. Selecting several
+  archives in Explorer and choosing *Extract here* does the same. Parts 2, 3… of split archives are skipped.
+- **Portable version:** `Riddle-RAR_x.y.z_x64_portable.zip` runs from any folder or USB stick. Settings and
+  saved passwords stay in a `data` folder next to it, and nothing is written to the PC.
+- The app is now called **Riddle RAR** (without the dash). Updating removes the old "Riddle-RAR"
+  install and shortcuts; your settings are kept.
 
 ### New in 2.0
 
@@ -51,9 +69,13 @@ Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 Download the latest `Riddle-RAR_x.y.z_x64-setup.exe` (or the `.msi`) from
 [Releases](https://github.com/DanRiddle/Riddle-RAR/releases) and run it. No admin rights needed.
 
-From 2.1 on, Riddle-RAR updates itself: when it starts it checks GitHub for a newer release,
+**Portable:** download `Riddle-RAR_x.y.z_x64_portable.zip`, unzip it anywhere and run `Riddle RAR.exe`.
+The `portable.txt` file next to it is what makes it portable; delete it to use the normal settings folder.
+The portable copy tells you when a new version is out but doesn't replace itself.
+
+From 2.1 on, Riddle RAR updates itself: when it starts it checks GitHub for a newer release,
 downloads it and installs it (if you're busy, it asks first with a *Restart and update* button).
-Updates are signed, and the app only installs files signed with the Riddle-RAR key. You can turn
+Updates are signed, and the app only installs files signed with the Riddle RAR key. You can turn
 this off in Settings, or check by hand in About > Check for updates.
 
 ## Keyboard shortcuts
@@ -83,7 +105,7 @@ file name, change the colours, and reopen Settings to pick it. The first line
 
 ## How it works
 
-Riddle-RAR is a [Tauri 2](https://tauri.app) app: a Rust core with a TypeScript UI.
+Riddle RAR is a [Tauri 2](https://tauri.app) app: a Rust core with a TypeScript UI.
 
 - `src-tauri/src/engine/` is the archive engine. `sevenzip.rs` drives the bundled
   [7-Zip](https://github.com/ip7z/7zip) command-line engine for most formats.
@@ -96,7 +118,7 @@ Riddle-RAR is a [Tauri 2](https://tauri.app) app: a Rust core with a TypeScript 
   writes the Explorer menu under `HKEY_CURRENT_USER` (no admin rights).
 - `src/` is the UI: `browser.ts` (virtualised file list and tree), `dialogs.ts`, `tools.ts`, `jobs.ts`, `themes.ts`.
 
-Riddle-RAR is built from scratch. It does not contain or reverse engineer any WinRAR code,
+Riddle RAR is built from scratch. It does not contain or reverse engineer any WinRAR code,
 and it cannot create `.rar` files (only RARLAB may). It opens them through 7-Zip. Its recovery
 data is its own format (`.rrec`), not WinRAR's recovery record.
 
@@ -124,4 +146,8 @@ repository secrets; a tag build fails if they are missing. Bump the version in `
 MIT, see [LICENSE](LICENSE). The bundled 7-Zip engine has its own license, see
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
 
-If Riddle-RAR helps you, visit [riddlecoding.com](https://riddlecoding.com).
+## Support
+
+Riddle RAR is free, with no ads or nag screens. If it helps you, you can
+[buy me a coffee on Ko-fi](https://ko-fi.com/dantheman7777), and visit
+[riddlecoding.com](https://riddlecoding.com) for my other projects.

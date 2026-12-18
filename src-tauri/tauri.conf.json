@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Riddle-RAR",
-  "version": "2.1.0",
+  "productName": "Riddle RAR",
+  "version": "2.2.0",
   "identifier": "com.riddlecoding.riddlerar",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -13,7 +13,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Riddle-RAR",
+        "title": "Riddle RAR",
         "width": 1180,
         "height": 740,
         "minWidth": 760,
@@ -35,7 +35,7 @@
     "copyright": "Copyright (c) 2026 Dan Riddle (Riddle Coding). MIT License.",
     "category": "Utility",
     "shortDescription": "Free, open-source archive manager",
-    "longDescription": "Riddle-RAR opens RAR, 7z, ZIP, TAR, ISO and 40+ other formats, and creates 7z, ZIP and TAR archives, with a modern themed interface.",
+    "longDescription": "Riddle RAR opens RAR, 7z, ZIP, TAR, ISO and 40+ other formats, and creates 7z, ZIP and TAR archives, with a modern themed interface.",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -54,6 +54,9 @@
       { "ext": ["iso", "cab", "wim", "arj", "lzh"], "name": "Disk image or archive", "description": "Archive", "role": "Viewer" }
     ],
     "windows": {
+      "wix": {
+        "upgradeCode": "7fcc0b2e-792a-5049-ad3c-55422754b207"
+      },
       "nsis": {
         "installMode": "currentUser",
         "installerIcon": "icons/icon.ico",
