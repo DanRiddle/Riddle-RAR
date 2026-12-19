@@ -68,6 +68,7 @@ pub fn builtin_profiles() -> Vec<Profile> {
         p("Quick (ZIP, fast)", CreateFormat::Zip, Level::Fast, None, false, false),
         p("Self-extracting program (.exe)", CreateFormat::SevenZ, Level::Balanced, None, true, false),
         p("Linux / server (tar.zst)", CreateFormat::TarZst, Level::Balanced, None, false, false),
+        p("Big backup, fastest (tar.zst, all cores)", CreateFormat::TarZst, Level::Fast, None, false, false),
     ]
 }
 

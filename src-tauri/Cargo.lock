@@ -3006,6 +3006,7 @@ dependencies = [
  "crc32fast",
  "filetime",
  "flate2",
+ "libc",
  "reed-solomon-erasure",
  "serde",
  "serde_json",

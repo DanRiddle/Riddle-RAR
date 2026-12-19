@@ -7,6 +7,7 @@ pub mod defender;
 pub mod model;
 pub mod recovery;
 pub mod sevenzip;
+pub mod space;
 pub mod tarball;
 
 use model::*;
@@ -39,6 +40,7 @@ pub fn extract(
     on_progress: ProgressFn,
 ) -> EngineResult<()> {
     let base = clean_path(base);
+    check_extract_space(archive, dest, items, password)?;
     std::fs::create_dir_all(dest)?;
     if base.is_empty() {
         return extract_raw(archive, dest, items, password, overwrite, cancel, on_progress);
@@ -59,6 +61,27 @@ pub fn extract(
         });
     let _ = std::fs::remove_dir_all(&staging);
     result
+}
+
+/// Stops an extraction that can't fit before any file is written. The sizes
+/// come from the archive's own listing (cheap for 7z, ZIP and RAR; skipped for
+/// compressed TAR files, which would have to be read in full to list).
+fn check_extract_space(archive: &Path, dest: &Path, items: &[String], password: Option<&str>) -> EngineResult<()> {
+    if tarball::detect(archive).is_some() {
+        return Ok(());
+    }
+    let Ok(listing) = sevenzip::list(archive, password) else {
+        return Ok(()); // The extraction itself reports why the archive can't be read.
+    };
+    let wanted = |path: &str| {
+        items.is_empty()
+            || items.iter().any(|i| {
+                let i = clean_path(i);
+                path == i || path.strip_prefix(i.as_str()).is_some_and(|rest| rest.starts_with('/'))
+            })
+    };
+    let needed: u64 = listing.entries.iter().filter(|e| !e.is_dir && wanted(&e.path)).map(|e| e.size).sum();
+    space::ensure(dest, needed)
 }
 
 fn extract_raw(
@@ -199,14 +222,25 @@ pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn
     }
     // A recovery file next to a replaced archive belongs to the old one.
     recovery::discard(req.dest);
-    if let Some(codec) = tarball::Codec::from_format(req.format) {
-        if req.password.is_some_and(|p| !p.is_empty()) {
-            return Err(EngineError::Unsupported(
-                "Compressed TAR archives cannot be password protected. Use 7z or ZIP.".into(),
-            ));
-        }
-        return tarball::create(req.dest, req.sources, codec, req.level, cancel, on_progress);
+    let codec = tarball::Codec::from_format(req.format);
+    if codec.is_some() && req.password.is_some_and(|p| !p.is_empty()) {
+        return Err(EngineError::Unsupported("Compressed TAR archives cannot be password protected. Use 7z or ZIP.".into()));
     }
+    if let Some(dir) = req.dest.parent() {
+        space::ensure(dir, space::least_archive_size(space::measure(req.sources), req.level))?;
+    }
+    let result = match codec {
+        Some(codec) => tarball::create(req.dest, req.sources, codec, req.level, cancel, on_progress),
+        None => create_7z(req, cancel, on_progress),
+    };
+    if result.is_err() {
+        // Cancelled or failed: don't leave a half-written archive or parts behind.
+        space::remove_partial(req.dest);
+    }
+    result
+}
+
+fn create_7z(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
     let (cwd, names) = relative_sources(req.sources);
     let args = sevenzip::CreateArgs {
         sfx: req.sfx,
@@ -216,15 +250,11 @@ pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn
         encrypt_names: req.encrypt_names,
         volume_size: req.volume_size,
     };
-    let result = if worth_splitting(req, &cwd) {
+    if worth_splitting(req, &cwd) {
         create_split(req.dest, &cwd, &names, &args, cancel, on_progress)
     } else {
         sevenzip::add(req.dest, &cwd, &names, &args, cancel, on_progress)
-    };
-    if result.is_err() {
-        let _ = std::fs::remove_file(req.dest);
     }
-    result
 }
 
 /// Below this much already-compressed data a second pass isn't worth it.

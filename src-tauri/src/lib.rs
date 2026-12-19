@@ -242,6 +242,37 @@ fn extract_target(archive: String, single_root: bool) -> String {
     engine::smart_target(Path::new(&archive), single_root).to_string_lossy().to_string()
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpaceInfo {
+    /// Total size of the files to pack.
+    source_bytes: u64,
+    /// The least the archive can take (videos, photos and archives at full size).
+    least_bytes: u64,
+    /// Free space on the destination drive, when it can be read.
+    dest_free: Option<u64>,
+    same_drive: bool,
+}
+
+/// Sizes for the hint under "Save as" in the create dialog.
+#[tauri::command]
+async fn space_info(sources: Vec<String>, dest: String, store: bool) -> CmdResult<SpaceInfo> {
+    blocking(move || {
+        let sources: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+        let size = engine::space::measure(&sources);
+        let level = if store { engine::model::Level::Store } else { engine::model::Level::Balanced };
+        let dest = PathBuf::from(dest);
+        let dir = dest.parent().map(Path::to_path_buf).unwrap_or_default();
+        Ok(SpaceInfo {
+            source_bytes: size.compressed + size.other,
+            least_bytes: engine::space::least_archive_size(size, level),
+            dest_free: engine::space::free_space(&dir),
+            same_drive: sources.first().is_some_and(|s| engine::space::same_drive(s, &dir)),
+        })
+    })
+    .await
+}
+
 /// Suggests `<folder>/<name>.<ext>` for a new archive made from `sources`.
 #[tauri::command]
 fn suggest_archive_path(sources: Vec<String>, extension: String) -> String {
@@ -846,6 +877,7 @@ pub fn run() {
             path_kind,
             extract_target,
             suggest_archive_path,
+            space_info,
             start_extract,
             start_create,
             start_add,
