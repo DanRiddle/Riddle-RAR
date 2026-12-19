@@ -3,11 +3,8 @@
 //   npx tauri icon assets/icon.svg -o src-tauri/icons   (all sizes, full maze badge)
 //   node scripts/build-icons.mjs                         (then this)
 //
-// At small sizes the circuit maze in the badge turns to noise, so this redraws
-// those sizes from simpler versions of the same design and rebuilds icon.ico:
-//   16-32 px  assets/icon-small.svg   bold "R" in a broken ring
-//   40-96 px  assets/icon-medium.svg  "R" with two rings of the maze
-//   128+ px   assets/icon.svg         the full logo
+// It renders every size straight from the vector (no scaling of one big
+// bitmap) and rebuilds icon.ico with more in-between sizes.
 // Android and iOS folders that `tauri icon` also writes are not used.
 
 import { readFileSync, writeFileSync, rmSync } from "node:fs";
@@ -17,12 +14,10 @@ import { Resvg } from "@resvg/resvg-js";
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
 const icons = join(root, "src-tauri", "icons");
-const svg = (name) => readFileSync(join(root, "assets", name), "utf8");
-const sources = { small: svg("icon-small.svg"), medium: svg("icon-medium.svg"), full: svg("icon.svg") };
+const source = readFileSync(join(root, "assets", "icon.svg"), "utf8");
 
-const sourceFor = (size) => (size <= 32 ? sources.small : size <= 96 ? sources.medium : sources.full);
 const render = (size) =>
-  new Resvg(sourceFor(size), { fitTo: { mode: "width", value: size }, background: "rgba(0,0,0,0)" }).render().asPng();
+  new Resvg(source, { fitTo: { mode: "width", value: size }, background: "rgba(0,0,0,0)" }).render().asPng();
 
 // Windows picks the closest frame, so give it the in-between sizes too.
 const ICO_SIZES = [16, 20, 24, 32, 40, 48, 64, 72, 96, 128, 256];
