@@ -415,11 +415,14 @@ pub struct CreateArgs<'a> {
     pub volume_size: Option<u64>,
 }
 
-/// Below this 7-Zip can't keep its dictionary, so never ask for less.
-const MIN_MEMORY: u64 = 700 * 1024 * 1024;
+/// The least that still gives good compression, in MB.
+const MIN_MEMORY_MB: u64 = 720;
 
 /// `free_memory` is what the PC has free now. 7z compression may use half of
-/// it; 7-Zip then runs fewer threads instead of making the PC swap.
+/// it; 7-Zip then runs fewer threads instead of making the PC swap. It never
+/// shrinks its dictionary to fit, and the 256 MB one of `-mx=9` alone takes
+/// 2.7 GB, so pick a smaller one here (measured: 128 MB takes 1.4 GB, 64 MB
+/// takes 0.7 GB).
 fn level_switches(format: CreateFormat, level: Level, free_memory: Option<u64>) -> Vec<String> {
     let mx = match level {
         Level::Store => 0,
@@ -432,7 +435,15 @@ fn level_switches(format: CreateFormat, level: Level, free_memory: Option<u64>) 
         v.push(format!("-mx={mx}"));
     }
     if let (CreateFormat::SevenZ, true, Some(free)) = (format, level != Level::Store, free_memory) {
-        v.push(format!("-mmemuse={}m", (free / 2).max(MIN_MEMORY) / (1024 * 1024)));
+        let limit = (free / 2 / (1024 * 1024)).max(MIN_MEMORY_MB);
+        v.push(format!("-mmemuse={limit}m"));
+        if level == Level::Smallest {
+            match limit {
+                2800.. => {}
+                1400..=2799 => v.push("-md=128m".into()),
+                _ => v.push("-md=64m".into()),
+            }
+        }
     }
     v
 }
@@ -634,7 +645,10 @@ mod tests {
         let gb = 1024 * 1024 * 1024;
         let has = |v: Vec<String>, s: &str| v.iter().any(|x| x == s);
         assert!(has(level_switches(CreateFormat::SevenZ, Level::Balanced, Some(8 * gb)), "-mmemuse=4096m"));
-        assert!(has(level_switches(CreateFormat::SevenZ, Level::Smallest, Some(gb)), "-mmemuse=700m"));
+        assert!(has(level_switches(CreateFormat::SevenZ, Level::Smallest, Some(gb)), "-mmemuse=720m"));
+        let smallest = |free| level_switches(CreateFormat::SevenZ, Level::Smallest, Some(free));
+        assert!(has(smallest(gb), "-md=64m") && has(smallest(4 * gb), "-md=128m"));
+        assert!(!smallest(8 * gb).iter().any(|x| x.starts_with("-md")));
         for (format, level, free) in [
             (CreateFormat::SevenZ, Level::Store, Some(gb)),
             (CreateFormat::Zip, Level::Balanced, Some(gb)),
