@@ -414,6 +414,7 @@ export async function createDialog(
       sources = sources.concat(fresh);
       if (wasEmpty || !dest.value) dest.value = await api.suggestArchivePath(sources, destExt());
       renderSources();
+      scheduleSpace();
     };
 
     const pw = passwordField("Password (optional)", undefined, true);
@@ -449,6 +450,7 @@ export async function createDialog(
       sfxRow.style.opacity = canSfx && format === "7z" ? "1" : ".5";
       volume.disabled = wantSfx() || !(format === "7z" || format === "zip");
       if (dest.value) dest.value = replaceExt(dest.value, destExt());
+      syncStoreHint();
     };
     const fmt = segmented(FORMATS, format, (v) => {
       format = v;
@@ -458,13 +460,22 @@ export async function createDialog(
     const level = segmented<Level>(
       [
         { value: "fast", label: "Fast", hint: "Quickest" },
-        { value: "balanced", label: "Balanced", hint: "Recommended" },
+        { value: "balanced", label: "Smart", hint: "Recommended" },
         { value: "smallest", label: "Smallest", hint: "Slowest" },
         { value: "store", label: "Store", hint: "No compression" },
       ],
       settings.createLevel,
-      () => (profileSel.value = ""),
+      () => {
+        profileSel.value = "";
+        syncStoreHint();
+        scheduleSpace();
+      },
     );
+    // Only 7z and ZIP can store some files and compress others.
+    const storeHint = h("p", { class: "hint" }, "Videos, photos and other files that are already compressed are stored as they are, so they go in fast. The rest is compressed.");
+    const syncStoreHint = () => {
+      storeHint.hidden = !(format === "7z" || format === "zip") || level.get() === "store";
+    };
 
     // Profiles: saved sets of the choices below.
     const advanced = h("details", { class: "advanced" });
@@ -486,6 +497,7 @@ export async function createDialog(
       syncFormat();
       if (p.askPassword || p.volumeSize !== null || p.sfx) advanced.open = true;
       if (p.askPassword) requestAnimationFrame(() => pw.input.focus());
+      scheduleSpace();
     };
     profileSel.addEventListener("change", () => {
       const p = profiles[Number(profileSel.value)];
@@ -516,7 +528,34 @@ export async function createDialog(
         filters: [{ name: destExt().toUpperCase(), extensions: [destExt().split(".").pop()!] }],
       });
       if (p) dest.value = replaceExt(p, destExt());
+      scheduleSpace();
     });
+
+    // Size, free space and a same-drive tip under "Save as".
+    const spaceHint = h("p", { class: "hint" });
+    let spaceSeq = 0;
+    const updateSpace = async () => {
+      const seq = ++spaceSeq;
+      const d = dest.value.trim();
+      if (!d || !sources.length) return void (spaceHint.textContent = "");
+      const info = await api.spaceInfo(sources, d, level.get() === "store").catch(() => null);
+      if (!info || seq !== spaceSeq) return;
+      const parts = [`${formatSize(info.sourceBytes)} to pack.`];
+      if (info.destFree !== null) parts.push(`${formatSize(info.destFree)} free on that drive.`);
+      spaceHint.classList.toggle("warn", info.destFree !== null && info.leastBytes > info.destFree);
+      if (info.destFree !== null && info.leastBytes > info.destFree) {
+        parts.push(`Not enough space: the archive needs at least ${formatSize(info.leastBytes)}. Pick another drive.`);
+      } else if (info.sameDrive && info.sourceBytes > 2e9) {
+        parts.push("Tip: for big jobs, saving to a different drive than the files is often faster, especially on a hard disk.");
+      }
+      spaceHint.textContent = parts.join(" ");
+    };
+    let spaceTimer = 0;
+    const scheduleSpace = () => {
+      window.clearTimeout(spaceTimer);
+      spaceTimer = window.setTimeout(() => void updateSpace(), 300);
+    };
+    dest.addEventListener("input", scheduleSpace);
 
     const finish = async (ok: boolean) => {
       if (done) return;
@@ -548,10 +587,10 @@ export async function createDialog(
       "Create archive",
       [
         h("div", { class: "field" }, srcLabel, srcBox, h("div", { style: "display:flex;gap:8px" }, button("Add files…", "small", () => void addPaths(false), ui.add), button("Add folder…", "small", () => void addPaths(true), ui.add))),
-        h("div", { class: "field" }, h("label", {}, "Save as"), h("div", { class: "row-input" }, dest, browse)),
+        h("div", { class: "field" }, h("label", {}, "Save as"), h("div", { class: "row-input" }, dest, browse), spaceHint),
         h("div", { class: "field" }, h("label", {}, "Profile"), h("div", { class: "row-input" }, profileSel, saveProfile)),
         h("div", { class: "field" }, h("span", { class: "label" }, "Format"), fmt.el),
-        h("div", { class: "field" }, h("span", { class: "label" }, "Compression"), level.el),
+        h("div", { class: "field" }, h("span", { class: "label" }, "Compression"), level.el, storeHint),
         (advanced.append(
           h("summary", {}, "Password, splitting and self-extracting"),
           h("div", { style: "display:grid;gap:14px" }, pw.el, encRow, pwNote, h("div", { class: "field" }, h("label", {}, "Split into parts"), volume), sfxRow),
@@ -569,6 +608,7 @@ export async function createDialog(
     );
     renderSources();
     syncFormat();
+    scheduleSpace();
   });
 }
 

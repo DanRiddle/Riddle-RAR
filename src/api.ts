@@ -73,6 +73,8 @@ export interface BatchItem {
   ok: boolean;
   output: string | null;
   error: string | null;
+  /** It worked, but the archive is incomplete or damaged. */
+  warning: string | null;
   usedSavedPassword: boolean;
 }
 
@@ -156,6 +158,8 @@ export interface JobEvent {
   title: string;
   state: "running" | "done" | "failed" | "cancelled";
   percent: number;
+  /** Bytes handled so far, when known. */
+  bytes: number | null;
   current: string | null;
   error: string | null;
   errorKind: string | null;
@@ -163,6 +167,8 @@ export interface JobEvent {
   archive: string | null;
   /** Report from scan, verify, checksum, benchmark and batch jobs. */
   result: unknown;
+  /** The job worked, but the archive is incomplete or damaged. */
+  warning: string | null;
 }
 
 export interface CmdError {
@@ -202,6 +208,12 @@ export const api = {
   openArchive: (path: string, password: string | null) => invoke<Listing>("open_archive", { path, password }),
   pathKind: (path: string) => invoke<{ exists: boolean; isDir: boolean; size: number }>("path_kind", { path }),
   extractTarget: (archive: string, singleRoot: boolean) => invoke<string>("extract_target", { archive, singleRoot }),
+  spaceInfo: (sources: string[], dest: string, store: boolean) =>
+    invoke<{ sourceBytes: number; leastBytes: number; destFree: number | null; sameDrive: boolean }>("space_info", {
+      sources,
+      dest,
+      store,
+    }),
   suggestArchivePath: (sources: string[], extension: string) =>
     invoke<string>("suggest_archive_path", { sources, extension }),
   startExtract: (req: {

@@ -22,6 +22,8 @@ pub struct BatchItem {
     /// Where the files went (extract only).
     pub output: Option<String>,
     pub error: Option<String>,
+    /// It worked, but the archive is incomplete or has other problems.
+    pub warning: Option<String>,
     /// True when a saved password opened the archive.
     pub used_saved_password: bool,
 }
@@ -101,7 +103,7 @@ fn failure(archive: &Path, e: EngineError, saved: &[String]) -> BatchItem {
         EngineError::PasswordRequired | EngineError::WrongPassword => locked_message(saved),
         other => other.to_string(),
     };
-    BatchItem { archive: archive.to_string_lossy().to_string(), ok: false, output: None, error: Some(error), used_saved_password: false }
+    BatchItem { archive: archive.to_string_lossy().to_string(), ok: false, output: None, error: Some(error), warning: None, used_saved_password: false }
 }
 
 /// Spreads one archive's 0-100 progress over its slice of the whole batch.
@@ -109,7 +111,7 @@ fn scaled<'a>(index: usize, total: usize, name: &'a str, on_progress: ProgressFn
     move |p: Progress| {
         let percent = (index as f32 + p.percent / 100.0) / total as f32 * 100.0;
         let file = p.current.map(|c| format!(" – {c}")).unwrap_or_default();
-        on_progress(Progress { percent, current: Some(format!("{} of {total}: {name}{file}", index + 1)) });
+        on_progress(Progress { percent, current: Some(format!("{} of {total}: {name}{file}", index + 1)), bytes: None });
     }
 }
 
@@ -127,7 +129,7 @@ pub fn extract_many(
     for (i, archive) in archives.iter().enumerate() {
         cancel.check()?;
         let name = archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let mut run = || -> EngineResult<(PathBuf, bool)> {
+        let mut run = || -> EngineResult<(PathBuf, bool, Option<String>)> {
             let password = password_for(archive, saved, cancel)?;
             let listing = super::list(archive, password.as_deref())?;
             let one_root = single_root(&listing.entries);
@@ -138,14 +140,15 @@ pub fn extract_many(
             };
             let mut progress = scaled(i, total, &name, &mut *on_progress);
             super::extract(archive, &target, &[], "", password.as_deref(), overwrite, cancel, &mut progress)?;
-            Ok((target, password.is_some()))
+            Ok((target, password.is_some(), listing.warning()))
         };
         items.push(match run() {
-            Ok((target, used)) => BatchItem {
+            Ok((target, used, warning)) => BatchItem {
                 archive: archive.to_string_lossy().to_string(),
                 ok: true,
                 output: Some(target.to_string_lossy().to_string()),
                 error: None,
+                warning,
                 used_saved_password: used,
             },
             Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),
@@ -162,18 +165,24 @@ pub fn test_many(archives: &[PathBuf], saved: &[String], cancel: &CancelToken, o
     for (i, archive) in archives.iter().enumerate() {
         cancel.check()?;
         let name = archive.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        let mut run = || -> EngineResult<bool> {
+        let mut run = || -> EngineResult<(bool, Option<String>)> {
             let password = password_for(archive, saved, cancel)?;
             let mut progress = scaled(i, total, &name, &mut *on_progress);
             super::test(archive, password.as_deref(), cancel, &mut progress)?;
-            Ok(password.is_some())
+            // Compressed TAR files were just read in full; listing would do it again.
+            let warning = match super::tarball::detect(archive) {
+                Some(_) => None,
+                None => super::list(archive, password.as_deref())?.warning(),
+            };
+            Ok((password.is_some(), warning))
         };
         items.push(match run() {
-            Ok(used) => BatchItem {
+            Ok((used, warning)) => BatchItem {
                 archive: archive.to_string_lossy().to_string(),
                 ok: true,
                 output: None,
                 error: None,
+                warning,
                 used_saved_password: used,
             },
             Err(EngineError::Cancelled) => return Err(EngineError::Cancelled),

@@ -189,7 +189,7 @@ pub fn create(archive: &Path, percent: u32, cancel: &CancelToken, on_progress: P
             file_hasher.update(&buf[..got]);
             block_hashes.extend_from_slice(&short_hash(&buf));
             if i % 64 == 0 {
-                on_progress(Progress { percent: i as f32 / blocks as f32 * 20.0, current: None });
+                on_progress(Progress { percent: i as f32 / blocks as f32 * 20.0, current: None, bytes: None });
             }
         }
     }
@@ -231,7 +231,7 @@ pub fn create(archive: &Path, percent: u32, cancel: &CancelToken, on_progress: P
                     .map_err(|e| EngineError::Failed(format!("{e:?}")))?;
                 if i % 64 == 0 {
                     let done = s0 as f32 / stripes as f32 + (i as f32 / blocks as f32) * (n as f32 / stripes as f32);
-                    on_progress(Progress { percent: 20.0 + done * 80.0, current: None });
+                    on_progress(Progress { percent: 20.0 + done * 80.0, current: None, bytes: None });
                 }
             }
             out.seek(SeekFrom::Start(parity_base + s0 * per_stripe))?;
@@ -256,7 +256,7 @@ pub fn create(archive: &Path, percent: u32, cancel: &CancelToken, on_progress: P
     match result {
         Ok(()) => {
             std::fs::rename(&tmp_path, &out_path)?;
-            on_progress(Progress { percent: 100.0, current: None });
+            on_progress(Progress { percent: 100.0, current: None, bytes: None });
             Ok(out_path)
         }
         Err(e) => {
@@ -328,7 +328,7 @@ fn find_damage(archive: &Path, rec: &Record, cancel: &CancelToken, on_progress: 
             bad.push(i);
         }
         if i % 64 == 0 {
-            on_progress(Progress { percent: i as f32 / h.blocks as f32 * 50.0, current: None });
+            on_progress(Progress { percent: i as f32 / h.blocks as f32 * 50.0, current: None, bytes: None });
         }
     }
     Ok((bad, actual != h.file_size))
@@ -370,7 +370,7 @@ pub fn check(archive: &Path, cancel: &CancelToken, on_progress: ProgressFn) -> E
         }
     }
     let ok = repairable(&h, &bad, |s, j| parity_good.contains(&(s * h.parity as u64 + j as u64)));
-    on_progress(Progress { percent: 100.0, current: None });
+    on_progress(Progress { percent: 100.0, current: None, bytes: None });
     Ok(Health { has_record: true, damaged_blocks: bad.len() as u64, total_blocks: h.blocks, repairable: ok, size_changed })
 }
 
@@ -431,7 +431,7 @@ pub fn repair(archive: &Path, cancel: &CancelToken, on_progress: ProgressFn) -> 
                 out.seek(SeekFrom::Start(start))?;
                 out.write_all(&block[..len])?;
             }
-            on_progress(Progress { percent: 50.0 + (k + 1) as f32 / total as f32 * 45.0, current: None });
+            on_progress(Progress { percent: 50.0 + (k + 1) as f32 / total as f32 * 45.0, current: None, bytes: None });
         }
         out.sync_all()?;
         drop(out);
@@ -447,7 +447,7 @@ pub fn repair(archive: &Path, cancel: &CancelToken, on_progress: ProgressFn) -> 
     match result {
         Ok(()) => {
             std::fs::rename(&tmp, &out_path)?;
-            on_progress(Progress { percent: 100.0, current: None });
+            on_progress(Progress { percent: 100.0, current: None, bytes: None });
             Ok(out_path)
         }
         Err(e) => {

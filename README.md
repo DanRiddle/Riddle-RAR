@@ -12,7 +12,7 @@ Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 ## What it does
 
 - **Opens almost anything:** RAR, 7z, ZIP, TAR, TAR.GZ/XZ/BZ2/ZST, ISO, CAB, WIM, ARJ, LZH and 40+ more.
-- **Creates** 7z, ZIP, TAR, TAR.ZST, TAR.XZ and TAR.GZ archives with simple presets: Fast, Balanced, Smallest.
+- **Creates** 7z, ZIP, TAR, TAR.ZST, TAR.XZ and TAR.GZ archives with simple presets: Fast, Smart, Smallest.
 - **Browse like a folder**, with a folder tree, breadcrumbs, sortable columns and real folder sizes.
 - **Instant search** across the whole archive.
 - **Double-click a file** to open it with its normal app. Archives inside archives open right in Riddle RAR.
@@ -24,6 +24,22 @@ Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 - **Split archives** into parts (25 MB, 100 MB, 700 MB, 2 GB, 4 GB).
 - **Themes:** Dark, Light, Riddle Gold, Midnight Blue, Follow Windows, plus your own.
 - No nag screens, no ads, no telemetry.
+
+### New in 2.3
+
+- **New icon:** the Riddle Coding logo is now the main mark, with a small archive box in the corner.
+- **Knows what won't shrink:** large files are sampled, so game data, encrypted files and other
+  already-compressed files are stored at once, whatever their name. This now also works for split
+  archives, self-extracting archives and "Add to archive".
+- **Incomplete archives are reported everywhere:** extract, test, convert and batch jobs tell you when
+  an archive is cut off or damaged, not only when you open it.
+- **Speed in the jobs panel**, next to the time left.
+- **Leaves memory for other programs:** 7z compression uses at most about half of the free memory.
+- **Smart** is the new name of the recommended compression level (it was called Balanced).
+- **Free space check:** creating or extracting stops before it starts if the files can't fit, and the
+  create dialog shows the size to pack and the free space on the target drive.
+- **No leftovers:** a cancelled or failed archive (including split parts) is deleted.
+- **Big backup profile:** multi-core tar.zst for very large folders.
 
 ### New in 2.2.2
 

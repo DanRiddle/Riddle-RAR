@@ -242,6 +242,37 @@ fn extract_target(archive: String, single_root: bool) -> String {
     engine::smart_target(Path::new(&archive), single_root).to_string_lossy().to_string()
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SpaceInfo {
+    /// Total size of the files to pack.
+    source_bytes: u64,
+    /// The least the archive can take (videos, photos and archives at full size).
+    least_bytes: u64,
+    /// Free space on the destination drive, when it can be read.
+    dest_free: Option<u64>,
+    same_drive: bool,
+}
+
+/// Sizes for the hint under "Save as" in the create dialog.
+#[tauri::command]
+async fn space_info(sources: Vec<String>, dest: String, store: bool) -> CmdResult<SpaceInfo> {
+    blocking(move || {
+        let sources: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
+        let size = engine::space::measure(&sources);
+        let level = if store { engine::model::Level::Store } else { engine::model::Level::Balanced };
+        let dest = PathBuf::from(dest);
+        let dir = dest.parent().map(Path::to_path_buf).unwrap_or_default();
+        Ok(SpaceInfo {
+            source_bytes: size.compressed + size.other,
+            least_bytes: engine::space::least_archive_size(size, level),
+            dest_free: engine::space::free_space(&dir),
+            same_drive: sources.first().is_some_and(|s| engine::space::same_drive(s, &dir)),
+        })
+    })
+    .await
+}
+
 /// Suggests `<folder>/<name>.<ext>` for a new archive made from `sources`.
 #[tauri::command]
 fn suggest_archive_path(sources: Vec<String>, extension: String) -> String {
@@ -290,6 +321,10 @@ fn start_extract(app: AppHandle, req: ExtractRequest) -> u64 {
     };
     let spec = JobSpec { kind: "extract", title, output: Some(req.dest.clone()), archive: None };
     jobs::spawn(&app, spec, move |cancel, progress| {
+        // Listing first gives the warning for incomplete archives and the size
+        // for the speed display. If it fails, extracting reports the reason.
+        let (warning, total) = look_inside(&req.archive, &req.password, &req.items);
+        let mut progress = |p: Progress| progress(Progress { bytes: share_of(p.percent, total), ..p });
         engine::extract(
             Path::new(&req.archive),
             Path::new(&req.dest),
@@ -298,9 +333,30 @@ fn start_extract(app: AppHandle, req: ExtractRequest) -> u64 {
             pw(&req.password),
             req.overwrite,
             cancel,
-            progress,
-        )
+            &mut progress,
+        )?;
+        Ok(JobDone { warning, ..Default::default() })
     })
+}
+
+/// The warning for an archive that can only be partly read, and the unpacked
+/// size of `items` (everything when empty).
+fn look_inside(archive: &str, password: &Option<String>, items: &[String]) -> (Option<String>, Option<u64>) {
+    // Compressed TAR files would have to be read in full just to list them.
+    if engine::tarball::detect(Path::new(archive)).is_some() {
+        return (None, None);
+    }
+    match engine::list(Path::new(archive), pw(password)) {
+        Ok(l) => {
+            let total = l.entries.iter().filter(|e| !e.is_dir && is_selected(&e.path, items)).map(|e| e.size).sum();
+            (l.warning(), Some(total))
+        }
+        Err(_) => (None, None),
+    }
+}
+
+fn share_of(percent: f32, total: Option<u64>) -> Option<u64> {
+    total.map(|t| (f64::from(percent) / 100.0 * t as f64) as u64)
 }
 
 #[derive(Deserialize)]
@@ -338,7 +394,11 @@ fn start_create(app: AppHandle, req: CreateRequestDto) -> u64 {
             volume_size: req.volume_size,
             sfx: req.sfx,
         };
-        engine::create(&r, cancel, progress)
+        engine::create(&r, cancel, progress)?;
+        // A split archive starts at "name.7z.001".
+        let first = engine::volume_path(r.dest, 1);
+        let output = (!r.dest.exists() && first.exists()).then(|| first.to_string_lossy().to_string());
+        Ok(JobDone { output, ..Default::default() })
     })
 }
 
@@ -367,7 +427,7 @@ fn start_protect(app: AppHandle, archive: String, percent: u32) -> u64 {
     };
     jobs::spawn(&app, spec, move |cancel, progress| {
         let rec = engine::recovery::create(Path::new(&archive), percent, cancel, progress)?;
-        Ok(JobDone { output: Some(rec.to_string_lossy().to_string()), result: None })
+        Ok(JobDone { output: Some(rec.to_string_lossy().to_string()), result: None, ..Default::default() })
     })
 }
 
@@ -376,7 +436,7 @@ fn start_check_recovery(app: AppHandle, archive: String) -> u64 {
     let spec = JobSpec { kind: "verify", title: format!("Checking {} for damage", file_name(&archive)), output: None, archive: None };
     jobs::spawn(&app, spec, move |cancel, progress| {
         let health = engine::recovery::check(Path::new(&archive), cancel, progress)?;
-        Ok(JobDone { output: None, result: serde_json::to_value(health).ok() })
+        Ok(JobDone { output: None, result: serde_json::to_value(health).ok(), ..Default::default() })
     })
 }
 
@@ -385,7 +445,7 @@ fn start_repair(app: AppHandle, archive: String) -> u64 {
     let spec = JobSpec { kind: "repair", title: format!("Repairing {}", file_name(&archive)), output: None, archive: None };
     jobs::spawn(&app, spec, move |cancel, progress| {
         let fixed = engine::recovery::repair(Path::new(&archive), cancel, progress)?;
-        Ok(JobDone { output: Some(fixed.to_string_lossy().to_string()), result: None })
+        Ok(JobDone { output: Some(fixed.to_string_lossy().to_string()), result: None, ..Default::default() })
     })
 }
 
@@ -394,7 +454,7 @@ fn start_scan(app: AppHandle, path: String) -> u64 {
     let spec = JobSpec { kind: "scan", title: format!("Scanning {} for viruses", file_name(&path)), output: None, archive: None };
     jobs::spawn(&app, spec, move |cancel, progress| {
         let report = engine::defender::scan(Path::new(&path), cancel, progress)?;
-        Ok(JobDone { output: None, result: serde_json::to_value(report).ok() })
+        Ok(JobDone { output: None, result: serde_json::to_value(report).ok(), ..Default::default() })
     })
 }
 
@@ -414,8 +474,9 @@ fn start_convert(
         archive: None,
     };
     jobs::spawn(&app, spec, move |cancel, progress| {
+        let (warning, _) = look_inside(&archive, &password, &[]);
         let out = engine::convert(Path::new(&archive), format, level, pw(&password), pw(&new_password), cancel, progress)?;
-        Ok(JobDone { output: Some(out.to_string_lossy().to_string()), result: None })
+        Ok(JobDone { output: Some(out.to_string_lossy().to_string()), result: None, warning })
     })
 }
 
@@ -425,7 +486,7 @@ fn start_make_sfx(app: AppHandle, archive: String) -> u64 {
     jobs::spawn(&app, spec, move |_cancel, _progress| {
         let module = engine::sevenzip::sfx_module()?;
         let exe = engine::make_sfx(Path::new(&archive), &module)?;
-        Ok(JobDone { output: Some(exe.to_string_lossy().to_string()), result: None })
+        Ok(JobDone { output: Some(exe.to_string_lossy().to_string()), result: None, ..Default::default() })
     })
 }
 
@@ -434,7 +495,7 @@ fn start_checksum(app: AppHandle, path: String) -> u64 {
     let spec = JobSpec { kind: "checksum", title: format!("Calculating checksums of {}", file_name(&path)), output: None, archive: None };
     jobs::spawn(&app, spec, move |cancel, progress| {
         let c = engine::checksum(Path::new(&path), cancel, progress)?;
-        Ok(JobDone { output: None, result: serde_json::to_value(c).ok() })
+        Ok(JobDone { output: None, result: serde_json::to_value(c).ok(), ..Default::default() })
     })
 }
 
@@ -442,9 +503,9 @@ fn start_checksum(app: AppHandle, path: String) -> u64 {
 fn start_benchmark(app: AppHandle) -> u64 {
     let spec = JobSpec { kind: "benchmark", title: "Running the 7-Zip benchmark".into(), output: None, archive: None };
     jobs::spawn(&app, spec, move |cancel, progress| {
-        progress(Progress { percent: 10.0, current: Some("Measuring compression and decompression speed…".into()) });
+        progress(Progress { percent: 10.0, current: Some("Measuring compression and decompression speed…".into()), bytes: None });
         let b = engine::sevenzip::benchmark(cancel)?;
-        Ok(JobDone { output: None, result: serde_json::to_value(b).ok() })
+        Ok(JobDone { output: None, result: serde_json::to_value(b).ok(), ..Default::default() })
     })
 }
 
@@ -542,6 +603,7 @@ async fn preview_file(archive: String, entry: String, size: u64, password: Optio
 
 #[tauri::command]
 fn start_add(app: AppHandle, archive: String, sources: Vec<String>, inside: String, password: Option<String>) -> u64 {
+    let level = app.state::<AppState>().settings.lock().expect("state poisoned").create_level;
     let spec = JobSpec {
         kind: "add",
         title: format!("Adding {} item(s) to {}", sources.len(), file_name(&archive)),
@@ -550,7 +612,7 @@ fn start_add(app: AppHandle, archive: String, sources: Vec<String>, inside: Stri
     };
     jobs::spawn(&app, spec, move |cancel, progress| {
         let sources: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
-        engine::add_to(Path::new(&archive), &sources, &inside, pw(&password), cancel, &mut *progress)?;
+        engine::add_to(Path::new(&archive), &sources, &inside, level, pw(&password), cancel, &mut *progress)?;
         engine::recovery::refresh(Path::new(&archive), cancel, progress)
     })
 }
@@ -572,7 +634,12 @@ fn start_delete(app: AppHandle, archive: String, items: Vec<String>, password: O
 #[tauri::command]
 fn start_test(app: AppHandle, archive: String, password: Option<String>) -> u64 {
     let spec = JobSpec { kind: "test", title: format!("Testing {}", file_name(&archive)), output: None, archive: None };
-    jobs::spawn(&app, spec, move |cancel, progress| engine::test(Path::new(&archive), pw(&password), cancel, progress))
+    jobs::spawn(&app, spec, move |cancel, progress| {
+        let (warning, total) = look_inside(&archive, &password, &[]);
+        let mut progress = |p: Progress| progress(Progress { bytes: share_of(p.percent, total), ..p });
+        engine::test(Path::new(&archive), pw(&password), cancel, &mut progress)?;
+        Ok(JobDone { warning, ..Default::default() })
+    })
 }
 
 #[tauri::command]
@@ -591,7 +658,7 @@ fn start_batch_extract(app: AppHandle, archives: Vec<String>, dest: Option<Strin
             _ => engine::batch::BatchDest::Beside,
         };
         let report = engine::batch::extract_many(&archives, &dest, overwrite, &saved, cancel, progress)?;
-        Ok(JobDone { output: None, result: serde_json::to_value(report).ok() })
+        Ok(JobDone { output: None, result: serde_json::to_value(report).ok(), ..Default::default() })
     })
 }
 
@@ -602,7 +669,7 @@ fn start_batch_test(app: AppHandle, archives: Vec<String>) -> u64 {
     jobs::spawn(&app, spec, move |cancel, progress| {
         let archives: Vec<PathBuf> = archives.iter().map(PathBuf::from).collect();
         let report = engine::batch::test_many(&archives, &saved, cancel, progress)?;
-        Ok(JobDone { output: None, result: serde_json::to_value(report).ok() })
+        Ok(JobDone { output: None, result: serde_json::to_value(report).ok(), ..Default::default() })
     })
 }
 
@@ -846,6 +913,7 @@ pub fn run() {
             path_kind,
             extract_target,
             suggest_archive_path,
+            space_info,
             start_extract,
             start_create,
             start_add,

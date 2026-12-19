@@ -354,7 +354,7 @@ pub fn parse_progress(token: &str) -> Option<Progress> {
         .map(|(_, f)| f.trim().to_string())
         .or_else(|| rest.strip_prefix("- ").map(|f| f.trim().to_string()))
         .filter(|f| !f.is_empty());
-    Some(Progress { percent, current })
+    Some(Progress { percent, current, bytes: None })
 }
 
 fn overwrite_switch(o: Overwrite) -> &'static str {
@@ -415,7 +415,15 @@ pub struct CreateArgs<'a> {
     pub volume_size: Option<u64>,
 }
 
-fn level_switches(format: CreateFormat, level: Level) -> Vec<String> {
+/// The least that still gives good compression, in MB.
+const MIN_MEMORY_MB: u64 = 720;
+
+/// `free_memory` is what the PC has free now. 7z compression may use half of
+/// it; 7-Zip then runs fewer threads instead of making the PC swap. It never
+/// shrinks its dictionary to fit, and the 256 MB one of `-mx=9` alone takes
+/// 2.7 GB, so pick a smaller one here (measured: 128 MB takes 1.4 GB, 64 MB
+/// takes 0.7 GB).
+fn level_switches(format: CreateFormat, level: Level, free_memory: Option<u64>) -> Vec<String> {
     let mx = match level {
         Level::Store => 0,
         Level::Fast => 1,
@@ -425,6 +433,17 @@ fn level_switches(format: CreateFormat, level: Level) -> Vec<String> {
     let mut v = vec!["-mmt=on".to_string()];
     if format != CreateFormat::Tar {
         v.push(format!("-mx={mx}"));
+    }
+    if let (CreateFormat::SevenZ, true, Some(free)) = (format, level != Level::Store, free_memory) {
+        let limit = (free / 2 / (1024 * 1024)).max(MIN_MEMORY_MB);
+        v.push(format!("-mmemuse={limit}m"));
+        if level == Level::Smallest {
+            match limit {
+                2800.. => {}
+                1400..=2799 => v.push("-md=128m".into()),
+                _ => v.push("-md=64m".into()),
+            }
+        }
     }
     v
 }
@@ -484,7 +503,7 @@ fn add_impl(
     };
     let mut c = job_command("a")?;
     c.current_dir(cwd).arg(t);
-    c.args(level_switches(args.format, args.level));
+    c.args(level_switches(args.format, args.level, super::space::free_memory()));
     if let Some(p) = password_arg(args.password) {
         if args.format == CreateFormat::Tar {
             return Err(EngineError::Unsupported("TAR archives cannot be password protected. Use 7z or ZIP.".into()));
@@ -620,6 +639,24 @@ pub fn delete(archive: &Path, items: &[String], password: Option<&str>, cancel: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_limit_follows_free_memory() {
+        let gb = 1024 * 1024 * 1024;
+        let has = |v: Vec<String>, s: &str| v.iter().any(|x| x == s);
+        assert!(has(level_switches(CreateFormat::SevenZ, Level::Balanced, Some(8 * gb)), "-mmemuse=4096m"));
+        assert!(has(level_switches(CreateFormat::SevenZ, Level::Smallest, Some(gb)), "-mmemuse=720m"));
+        let smallest = |free| level_switches(CreateFormat::SevenZ, Level::Smallest, Some(free));
+        assert!(has(smallest(gb), "-md=64m") && has(smallest(4 * gb), "-md=128m"));
+        assert!(!smallest(8 * gb).iter().any(|x| x.starts_with("-md")));
+        for (format, level, free) in [
+            (CreateFormat::SevenZ, Level::Store, Some(gb)),
+            (CreateFormat::Zip, Level::Balanced, Some(gb)),
+            (CreateFormat::SevenZ, Level::Balanced, None),
+        ] {
+            assert!(!level_switches(format, level, free).iter().any(|x| x.starts_with("-mmemuse")));
+        }
+    }
 
     #[test]
     fn parses_progress_tokens() {

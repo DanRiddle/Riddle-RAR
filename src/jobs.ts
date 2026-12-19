@@ -4,13 +4,28 @@ import { listen } from "@tauri-apps/api/event";
 import { openPath, revealItemInDir } from "@tauri-apps/plugin-opener";
 import { api, type JobEvent } from "./api";
 import { ui } from "./icons";
-import { formatDuration, h } from "./util";
+import { formatDuration, formatSize, h } from "./util";
 
 interface Tracked {
   ev: JobEvent;
   started: number;
   el: HTMLElement;
   timer?: number;
+  /** Recent (time, bytes) points, for the speed over the last few seconds. */
+  points: [number, number][];
+}
+
+const SPEED_WINDOW = 5000;
+
+/** Bytes per second over the last few seconds, or 0 when not known yet. */
+function speed(t: Tracked): number {
+  const now = performance.now();
+  if (t.ev.bytes !== null) t.points.push([now, t.ev.bytes]);
+  while (t.points.length > 2 && now - t.points[0][0] > SPEED_WINDOW) t.points.shift();
+  if (t.points.length < 2) return 0;
+  const [t0, b0] = t.points[0];
+  const [t1, b1] = t.points[t.points.length - 1];
+  return t1 - t0 < 1000 ? 0 : Math.max(0, ((b1 - b0) / (t1 - t0)) * 1000);
 }
 
 export class JobPanel {
@@ -32,7 +47,7 @@ export class JobPanel {
     let t = this.jobs.get(ev.id);
     const wasRunning = t?.ev.state === "running";
     if (!t) {
-      t = { ev, started: performance.now(), el: h("div", { class: "job" }) };
+      t = { ev, started: performance.now(), el: h("div", { class: "job" }), points: [] };
       this.jobs.set(ev.id, t);
       this.el.prepend(t.el);
     }
@@ -40,7 +55,8 @@ export class JobPanel {
     this.render(t);
     if (ev.state !== "running" && (wasRunning || !t.timer)) {
       this.onFinished(ev);
-      if (ev.state === "done" || ev.state === "cancelled") {
+      // A warning stays until it is dismissed.
+      if ((ev.state === "done" && !ev.warning) || ev.state === "cancelled") {
         window.clearTimeout(t.timer);
         const id = ev.id;
         t.timer = window.setTimeout(() => this.dismiss(id), ev.state === "done" ? 9000 : 3000);
@@ -60,17 +76,20 @@ export class JobPanel {
   private render(t: Tracked): void {
     const ev = t.ev;
     const pct = Math.max(0, Math.min(100, ev.percent));
-    t.el.className = `job ${ev.state}`;
+    t.el.className = `job ${ev.state}${ev.warning ? " warned" : ""}`;
     const elapsed = (performance.now() - t.started) / 1000;
     let sub: string;
     switch (ev.state) {
       case "running": {
         const left = pct > 2 && elapsed > 1.5 ? formatDuration((elapsed * (100 - pct)) / pct) : "";
-        sub = [`${pct.toFixed(0)}%`, left && `about ${left} left`, ev.current].filter(Boolean).join(" · ");
+        const rate = speed(t);
+        sub = [`${pct.toFixed(0)}%`, rate > 0 && `${formatSize(rate)}/s`, left && `about ${left} left`, ev.current].filter(Boolean).join(" · ");
         break;
       }
       case "done":
-        sub = `Finished in ${formatDuration(elapsed) || "under a second"}${ev.output ? ` · ${ev.output}` : ""}`;
+        sub = ev.warning
+          ? `Finished, but check this archive: ${ev.warning}`
+          : `Finished in ${formatDuration(elapsed) || "under a second"}${ev.output ? ` · ${ev.output}` : ""}`;
         break;
       case "cancelled":
         sub = "Cancelled";

@@ -140,7 +140,7 @@ export function convertDialog(name: string, settings: Settings): Promise<Convert
   const level = segmented<Level>(
     [
       { value: "fast", label: "Fast" },
-      { value: "balanced", label: "Balanced" },
+      { value: "balanced", label: "Smart" },
       { value: "smallest", label: "Smallest" },
     ],
     settings.createLevel === "store" ? "balanced" : settings.createLevel,
@@ -358,13 +358,16 @@ export function batchExtractDialog(archives: string[], settings: Settings, pickF
 export function batchReportDialog(kind: "extract" | "test", report: BatchReport, openFolder: (path: string) => void): void {
   const verb = kind === "extract" ? "extracted" : "tested OK";
   const allOk = report.failed === 0;
+  const warned = report.items.filter((it) => it.warning).length;
   const title = allOk
-    ? `All ${plural(report.ok, "archive")} ${verb}`
+    ? warned
+      ? `${plural(report.ok, "archive")} ${verb}, ${warned} with a warning`
+      : `All ${plural(report.ok, "archive")} ${verb}`
     : `${report.ok} of ${report.items.length} ${verb}, ${report.failed} failed`;
   const items = report.items.map((it) => {
-    const mark = h("span", { class: it.ok ? "ok" : "bad" });
-    mark.innerHTML = it.ok ? ui.check : ui.close;
-    const sub = it.ok ? (it.output ? `→ ${it.output}` : it.usedSavedPassword ? "Opened with a saved password" : "") : (it.error ?? "Failed");
+    const mark = h("span", { class: it.warning ? "warn" : it.ok ? "ok" : "bad" });
+    mark.innerHTML = it.warning ? ui.info : it.ok ? ui.check : ui.close;
+    const sub = it.warning ? it.warning : it.ok ? (it.output ? `→ ${it.output}` : it.usedSavedPassword ? "Opened with a saved password" : "") : (it.error ?? "Failed");
     const li = h("li", { title: it.archive }, mark, h("span", {}, baseName(it.archive)), sub ? h("small", {}, sub) : null);
     if (it.ok && it.output) {
       li.style.cursor = "pointer";
@@ -375,7 +378,15 @@ export function batchReportDialog(kind: "extract" | "test", report: BatchReport,
   info(
     kind === "extract" ? "Batch extract finished" : "Batch test finished",
     [
-      head(allOk ? "ok" : report.ok ? "warn" : "bad", kind === "extract" ? ui.extract : ui.test, title, allOk ? "No errors." : "The archives marked in red were skipped."),
+      head(
+        allOk && !warned ? "ok" : report.ok ? "warn" : "bad",
+        kind === "extract" ? ui.extract : ui.test,
+        title,
+        [
+          warned ? `${plural(warned, "archive")} incomplete or damaged: some files may be missing.` : "",
+          allOk ? (warned ? "" : "No errors.") : "The archives marked in red were skipped.",
+        ].filter(Boolean).join(" "),
+      ),
       h("ul", { class: "batch-list" }, ...items),
       kind === "extract" && report.ok ? h("small", { class: "hint" }, "Click an archive to open the folder it went to.") : null,
     ],

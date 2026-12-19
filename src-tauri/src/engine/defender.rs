@@ -51,7 +51,7 @@ pub fn scan(path: &Path, cancel: &CancelToken, on_progress: ProgressFn) -> Engin
     let exe = scanner().ok_or_else(|| {
         EngineError::Unsupported("Microsoft Defender's scanner (MpCmdRun.exe) was not found on this PC.".into())
     })?;
-    on_progress(Progress { percent: 5.0, current: Some("Microsoft Defender is scanning…".into()) });
+    on_progress(Progress { percent: 5.0, current: Some("Microsoft Defender is scanning…".into()), bytes: None });
     let mut c = Command::new(&exe);
     c.args(["-Scan", "-ScanType", "3", "-DisableRemediation", "-File"]).arg(path);
     c.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
