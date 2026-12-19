@@ -59,13 +59,24 @@ pub struct Split {
     pub stored_bytes: u64,
     pub others: Vec<String>,
     pub other_bytes: u64,
+    /// Folders or files the walk couldn't open (no permission and the like),
+    /// relative to `cwd`. 7-Zip skips them too, with only a warning.
+    pub unreadable: Vec<String>,
 }
 
 pub fn split(cwd: &Path, names: &[String], cancel: &CancelToken) -> EngineResult<Split> {
     let mut s = Split::default();
     for name in names {
-        for entry in walkdir::WalkDir::new(cwd.join(name)).follow_links(true).into_iter().filter_map(Result::ok) {
+        for entry in walkdir::WalkDir::new(cwd.join(name)).follow_links(true) {
             cancel.check()?;
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => {
+                    let p = e.path().map(|p| p.strip_prefix(cwd).unwrap_or(p).to_string_lossy().to_string());
+                    s.unreadable.push(p.unwrap_or_else(|| name.clone()));
+                    continue;
+                }
+            };
             if !entry.file_type().is_file() {
                 continue;
             }

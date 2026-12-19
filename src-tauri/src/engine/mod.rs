@@ -199,6 +199,7 @@ pub fn find_password(archive: &Path, candidates: &[String], cancel: &CancelToken
     Err(EngineError::PasswordRequired)
 }
 
+#[derive(Clone, Copy)]
 pub struct CreateRequest<'a> {
     pub dest: &'a Path,
     pub sources: &'a [PathBuf],
@@ -233,21 +234,48 @@ pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn
         let least = space::least_archive_size(space::measure(req.sources), req.level);
         space::ensure(parent, least + volume.unwrap_or(0).min(least))?;
     }
-    if req.dest.exists() {
-        std::fs::remove_file(req.dest)?;
-    }
-    // A recovery file next to a replaced archive belongs to the old one.
-    recovery::discard(req.dest);
+    // Replacing an archive: build the new one beside it and swap only when it
+    // is complete, so a cancel or failure never costs the old one.
+    let replacing = volume.is_none() && req.dest.is_file();
+    let building = if replacing { replacement_path(req.dest) } else { req.dest.to_path_buf() };
+    let _ = std::fs::remove_file(&building);
+    let job = CreateRequest { dest: &building, ..*req };
     let result = match codec {
-        Some(codec) => tarball::create(req.dest, req.sources, codec, req.level, cancel, on_progress).map(|()| None),
-        None => create_7z(req, cancel, on_progress),
+        Some(codec) => tarball::create(job.dest, job.sources, codec, job.level, cancel, on_progress).map(|()| None),
+        None => create_7z(&job, cancel, on_progress),
     };
     if result.is_err() {
         // Cancelled or failed: don't leave a half-written archive or parts behind.
-        space::remove_partial(req.dest);
-        let _ = std::fs::remove_file(with_suffix(req.dest, ".tmp"));
+        space::remove_partial(&building);
+        let _ = std::fs::remove_file(with_suffix(&building, ".tmp"));
+        return result;
     }
+    if replacing {
+        // The new archive is complete; if the old one can't be removed (open in
+        // another program), keep the new one under its own name.
+        if let Err(e) = std::fs::remove_file(req.dest).and_then(|()| std::fs::rename(&building, req.dest)) {
+            return Err(EngineError::Failed(format!(
+                "The new archive is ready, but {} couldn't be replaced ({e}). It may be open in another program. The new archive was saved as {}.",
+                req.dest.display(),
+                building.display()
+            )));
+        }
+    }
+    // A recovery file next to a replaced archive belongs to the old one.
+    recovery::discard(req.dest);
     result
+}
+
+/// `photos.zip` is rebuilt as `photos.riddlerar-new.zip`: same folder (so the
+/// final rename is instant), same extension (7-Zip's self-extractor and the
+/// TAR codecs go by it).
+fn replacement_path(dest: &Path) -> PathBuf {
+    let name = dest.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let new_name = match name.split_once('.') {
+        Some((stem, ext)) => format!("{stem}.riddlerar-new.{ext}"),
+        None => format!("{name}.riddlerar-new"),
+    };
+    dest.with_file_name(new_name)
 }
 
 fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
@@ -284,19 +312,24 @@ fn create_planned(
     on_progress: ProgressFn,
 ) -> EngineResult<Option<String>> {
     // Two passes need a format with levels, and sources named relative to one folder.
-    let can_split = matches!(req.format, CreateFormat::SevenZ | CreateFormat::Zip)
-        && req.level != Level::Store
-        && req.sources.iter().all(|s| s.parent() == Some(cwd));
-    if !can_split {
+    let same_folder = req.sources.iter().all(|s| s.parent() == Some(cwd));
+    if !same_folder {
         return sevenzip::add(req.dest, cwd, names, args, cancel, on_progress).map(|()| None);
     }
+    // The plan lists every file, so the finished archive can be checked
+    // against it: 7-Zip skips a locked file or a folder it can't open with
+    // only a warning.
     let plan = content::split(cwd, names, cancel)?;
-    if plan.stored_bytes < SPLIT_MIN_BYTES {
+    let check = |archive: &Path| check_complete(archive, cwd, &plan, args.password);
+    let can_split = matches!(req.format, CreateFormat::SevenZ | CreateFormat::Zip) && req.level != Level::Store;
+    if !can_split || plan.stored_bytes < SPLIT_MIN_BYTES {
         let total = plan.stored_bytes + plan.other_bytes;
         let mut progress = |p: Progress| on_progress(with_bytes(p, total));
-        return sevenzip::add(req.dest, cwd, names, args, cancel, &mut progress).map(|()| None);
+        sevenzip::add(req.dest, cwd, names, args, cancel, &mut progress)?;
+        // A split archive is read from its first part.
+        let first = if req.volume_size.is_some_and(|v| v > 0) { volume_path(req.dest, 1) } else { req.dest.to_path_buf() };
+        return check(&first);
     }
-    let check = |archive: &Path| check_complete(archive, cwd, &plan, args.password);
     let Some(size) = req.volume_size.filter(|v| *v > 0) else {
         two_passes(req.dest, cwd, names, args, &plan, cancel, on_progress)?;
         return check(req.dest);
@@ -428,7 +461,8 @@ fn check_complete(archive: &Path, cwd: &Path, plan: &content::Split, password: O
         listing.entries.iter().filter(|e| !e.is_dir).map(|e| e.path.to_lowercase()).collect();
     let missing: Vec<&String> =
         plan.stored.iter().chain(&plan.others).filter(|p| !have.contains(&clean_path(p).to_lowercase())).collect();
-    let (gone, unreadable): (Vec<&String>, Vec<&String>) = missing.into_iter().partition(|p| !cwd.join(p).exists());
+    let (gone, mut unreadable): (Vec<&String>, Vec<&String>) = missing.into_iter().partition(|p| !cwd.join(p).exists());
+    unreadable.extend(plan.unreadable.iter());
     let quote = |files: &[&String]| {
         let mut names: Vec<String> = files.iter().take(3).map(|p| format!("\"{p}\"")).collect();
         if files.len() > 3 {
@@ -571,21 +605,20 @@ fn add_planned(
     cancel: &CancelToken,
     on_progress: ProgressFn,
 ) -> EngineResult<Option<String>> {
-    let can_split = matches!(args.format, CreateFormat::SevenZ | CreateFormat::Zip)
-        && args.level != Level::Store
-        && names.iter().all(|n| Path::new(n).is_relative());
-    if !can_split {
+    if !names.iter().all(|n| Path::new(n).is_relative()) {
         return sevenzip::add(archive, cwd, names, args, cancel, on_progress).map(|()| None);
     }
     let plan = content::split(cwd, names, cancel)?;
+    let can_split = matches!(args.format, CreateFormat::SevenZ | CreateFormat::Zip) && args.level != Level::Store;
     // Every pass copies the whole archive, so with a mix of files a second
     // pass into a huge archive would cost more than it saves.
     let current = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
     let worth_it = plan.others.is_empty() || current < plan.stored_bytes.saturating_mul(4);
-    if plan.stored_bytes < SPLIT_MIN_BYTES || !worth_it {
+    if !can_split || plan.stored_bytes < SPLIT_MIN_BYTES || !worth_it {
         let total = plan.stored_bytes + plan.other_bytes;
         let mut progress = |p: Progress| on_progress(with_bytes(p, total));
-        return sevenzip::add(archive, cwd, names, args, cancel, &mut progress).map(|()| None);
+        sevenzip::add(archive, cwd, names, args, cancel, &mut progress)?;
+        return check_complete(archive, cwd, &plan, args.password);
     }
     two_passes(archive, cwd, names, args, &plan, cancel, on_progress)?;
     check_complete(archive, cwd, &plan, args.password)
@@ -862,6 +895,75 @@ mod tests {
         let l = list(&cut, None).unwrap();
         assert!(!l.entries.is_empty());
         assert!(l.problems.iter().any(|p| p.contains("ends too early")), "{:?}", l.problems);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_that_cannot_be_read_stops_the_job() {
+        use std::os::unix::fs::PermissionsExt;
+        if sevenzip::engine().is_err() || unsafe { libc::geteuid() } == 0 {
+            eprintln!("7-Zip not found or running as root, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(src.join("blocked")).unwrap();
+        std::fs::write(src.join("ok.txt"), "ok").unwrap();
+        std::fs::write(src.join("blocked/secret.txt"), "x").unwrap();
+        std::fs::set_permissions(src.join("blocked"), std::fs::Permissions::from_mode(0o000)).unwrap();
+        let arc = dir.path().join("a.zip");
+        let sources = vec![src.clone()];
+        let req = CreateRequest {
+            dest: &arc,
+            sources: &sources,
+            format: CreateFormat::Zip,
+            level: Level::Fast,
+            password: None,
+            encrypt_names: false,
+            volume_size: None,
+            sfx: false,
+        };
+        let err = create(&req, &CancelToken::default(), &mut |_| {}).unwrap_err().to_string();
+        std::fs::set_permissions(src.join("blocked"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(err.contains("blocked"), "{err}");
+        assert!(!arc.exists());
+    }
+
+    #[test]
+    fn replacing_keeps_the_old_archive_until_the_new_one_is_done() {
+        if sevenzip::engine().is_err() {
+            eprintln!("7-Zip not found, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("src");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("new.txt"), "new").unwrap();
+        let arc = dir.path().join("my.data.7z");
+        std::fs::write(&arc, b"old archive").unwrap();
+        let sources = vec![src.clone()];
+        let mut req = CreateRequest {
+            dest: &arc,
+            sources: &sources,
+            format: CreateFormat::SevenZ,
+            level: Level::Fast,
+            password: None,
+            encrypt_names: false,
+            volume_size: None,
+            sfx: false,
+        };
+        // Cancelled: the old archive is untouched and nothing is left over.
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        assert!(create(&req, &cancel, &mut |_| {}).is_err());
+        assert_eq!(std::fs::read(&arc).unwrap(), b"old archive");
+        assert!(!replacement_path(&arc).exists());
+        assert_eq!(replacement_path(&arc).file_name().unwrap(), "my.riddlerar-new.data.7z");
+        // Finished: the new archive takes the old one's place.
+        req.level = Level::Balanced;
+        create(&req, &CancelToken::default(), &mut |_| {}).unwrap();
+        assert!(list(&arc, None).unwrap().entries.iter().any(|e| e.path == "src/new.txt"));
+        assert!(!replacement_path(&arc).exists());
     }
 
     #[test]
