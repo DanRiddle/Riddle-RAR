@@ -450,6 +450,7 @@ export async function createDialog(
       sfxRow.style.opacity = canSfx && format === "7z" ? "1" : ".5";
       volume.disabled = wantSfx() || !(format === "7z" || format === "zip");
       if (dest.value) dest.value = replaceExt(dest.value, destExt());
+      syncStoreHint();
     };
     const fmt = segmented(FORMATS, format, (v) => {
       format = v;
@@ -466,9 +467,15 @@ export async function createDialog(
       settings.createLevel,
       () => {
         profileSel.value = "";
+        syncStoreHint();
         scheduleSpace();
       },
     );
+    // Only 7z and ZIP can store some files and compress others.
+    const storeHint = h("p", { class: "hint" }, "Videos, photos and other files that are already compressed are stored as they are, so they go in fast. The rest is compressed.");
+    const syncStoreHint = () => {
+      storeHint.hidden = !(format === "7z" || format === "zip") || level.get() === "store";
+    };
 
     // Profiles: saved sets of the choices below.
     const advanced = h("details", { class: "advanced" });
@@ -583,7 +590,7 @@ export async function createDialog(
         h("div", { class: "field" }, h("label", {}, "Save as"), h("div", { class: "row-input" }, dest, browse), spaceHint),
         h("div", { class: "field" }, h("label", {}, "Profile"), h("div", { class: "row-input" }, profileSel, saveProfile)),
         h("div", { class: "field" }, h("span", { class: "label" }, "Format"), fmt.el),
-        h("div", { class: "field" }, h("span", { class: "label" }, "Compression"), level.el, h("p", { class: "hint" }, "Videos, photos and other files that are already compressed are stored as they are, so they go in fast. The rest is compressed.")),
+        h("div", { class: "field" }, h("span", { class: "label" }, "Compression"), level.el, storeHint),
         (advanced.append(
           h("summary", {}, "Password, splitting and self-extracting"),
           h("div", { style: "display:grid;gap:14px" }, pw.el, encRow, pwNote, h("div", { class: "field" }, h("label", {}, "Split into parts"), volume), sfxRow),

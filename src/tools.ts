@@ -360,7 +360,9 @@ export function batchReportDialog(kind: "extract" | "test", report: BatchReport,
   const allOk = report.failed === 0;
   const warned = report.items.filter((it) => it.warning).length;
   const title = allOk
-    ? `All ${plural(report.ok, "archive")} ${verb}`
+    ? warned
+      ? `${plural(report.ok, "archive")} ${verb}, ${warned} with a warning`
+      : `All ${plural(report.ok, "archive")} ${verb}`
     : `${report.ok} of ${report.items.length} ${verb}, ${report.failed} failed`;
   const items = report.items.map((it) => {
     const mark = h("span", { class: it.warning ? "warn" : it.ok ? "ok" : "bad" });
