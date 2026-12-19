@@ -1,6 +1,6 @@
 [package]
 name = "riddle-rar"
-version = "2.2.2"
+version = "2.3.0"
 description = "Riddle-RAR: a free, open-source, modern archive manager"
 authors = ["Dan Riddle (Riddle Coding)"]
 license = "MIT"

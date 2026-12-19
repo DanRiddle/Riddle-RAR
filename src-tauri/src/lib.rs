@@ -342,6 +342,10 @@ fn start_extract(app: AppHandle, req: ExtractRequest) -> u64 {
 /// The warning for an archive that can only be partly read, and the unpacked
 /// size of `items` (everything when empty).
 fn look_inside(archive: &str, password: &Option<String>, items: &[String]) -> (Option<String>, Option<u64>) {
+    // Compressed TAR files would have to be read in full just to list them.
+    if engine::tarball::detect(Path::new(archive)).is_some() {
+        return (None, None);
+    }
     match engine::list(Path::new(archive), pw(password)) {
         Ok(l) => {
             let total = l.entries.iter().filter(|e| !e.is_dir && is_selected(&e.path, items)).map(|e| e.size).sum();

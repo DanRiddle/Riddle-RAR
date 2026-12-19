@@ -169,7 +169,11 @@ pub fn test_many(archives: &[PathBuf], saved: &[String], cancel: &CancelToken, o
             let password = password_for(archive, saved, cancel)?;
             let mut progress = scaled(i, total, &name, &mut *on_progress);
             super::test(archive, password.as_deref(), cancel, &mut progress)?;
-            let warning = super::list(archive, password.as_deref())?.warning();
+            // Compressed TAR files were just read in full; listing would do it again.
+            let warning = match super::tarball::detect(archive) {
+                Some(_) => None,
+                None => super::list(archive, password.as_deref())?.warning(),
+            };
             Ok((password.is_some(), warning))
         };
         items.push(match run() {
