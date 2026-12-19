@@ -25,6 +25,13 @@ Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 - **Themes:** Dark, Light, Riddle Gold, Midnight Blue, Follow Windows, plus your own.
 - No nag screens, no ads, no telemetry.
 
+### New in 2.3.1
+
+- A file that is deleted or moved while an archive is being made (for example a download that
+  finishes) no longer throws the whole archive away: the archive is kept and the warning names the file.
+  A file that can't be read still stops the job, and the message now says which file it is.
+- Small sizes in warnings show in MB or KB instead of "0.00 GB"; pop-ups no longer cover the job list.
+
 ### New in 2.3
 
 - **New icon:** the Riddle Coding logo is now the main mark, with a small archive box in the corner.

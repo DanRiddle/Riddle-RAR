@@ -164,9 +164,11 @@ fn explain_problems(raw: &[String], tail_size: u64) -> Vec<String> {
     for r in raw {
         let l = r.to_lowercase();
         let msg = if l.contains("data after the end") {
-            let gb = tail_size as f64 / 1e9;
             if tail_size >= 1_000_000 {
-                format!("Only part of this file is a readable archive. {gb:.2} GB after it can't be read, so files may be missing. The download is probably incomplete or damaged.")
+                format!(
+                    "Only part of this file is a readable archive. The last {} can't be read, so files may be missing. The download is probably incomplete or damaged.",
+                    super::space::human(tail_size)
+                )
             } else {
                 "There is extra data after the end of the archive. Some files may be missing.".to_string()
             }

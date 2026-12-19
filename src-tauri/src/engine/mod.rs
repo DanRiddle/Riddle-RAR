@@ -210,7 +210,7 @@ pub struct CreateRequest<'a> {
     pub sfx: bool,
 }
 
-pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
+pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<Option<String>> {
     if req.sources.is_empty() {
         return Err(EngineError::Failed("Nothing to add.".into()));
     }
@@ -239,7 +239,7 @@ pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn
     // A recovery file next to a replaced archive belongs to the old one.
     recovery::discard(req.dest);
     let result = match codec {
-        Some(codec) => tarball::create(req.dest, req.sources, codec, req.level, cancel, on_progress),
+        Some(codec) => tarball::create(req.dest, req.sources, codec, req.level, cancel, on_progress).map(|()| None),
         None => create_7z(req, cancel, on_progress),
     };
     if result.is_err() {
@@ -256,7 +256,7 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-fn create_7z(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
+fn create_7z(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<Option<String>> {
     let (cwd, names) = relative_sources(req.sources);
     let args = sevenzip::CreateArgs {
         sfx: req.sfx,
@@ -282,21 +282,21 @@ fn create_planned(
     args: &sevenzip::CreateArgs,
     cancel: &CancelToken,
     on_progress: ProgressFn,
-) -> EngineResult<()> {
+) -> EngineResult<Option<String>> {
     // Two passes need a format with levels, and sources named relative to one folder.
     let can_split = matches!(req.format, CreateFormat::SevenZ | CreateFormat::Zip)
         && req.level != Level::Store
         && req.sources.iter().all(|s| s.parent() == Some(cwd));
     if !can_split {
-        return sevenzip::add(req.dest, cwd, names, args, cancel, on_progress);
+        return sevenzip::add(req.dest, cwd, names, args, cancel, on_progress).map(|()| None);
     }
     let plan = content::split(cwd, names, cancel)?;
     if plan.stored_bytes < SPLIT_MIN_BYTES {
         let total = plan.stored_bytes + plan.other_bytes;
         let mut progress = |p: Progress| on_progress(with_bytes(p, total));
-        return sevenzip::add(req.dest, cwd, names, args, cancel, &mut progress);
+        return sevenzip::add(req.dest, cwd, names, args, cancel, &mut progress).map(|()| None);
     }
-    let check = |archive: &Path| check_complete(archive, &plan, args.password);
+    let check = |archive: &Path| check_complete(archive, cwd, &plan, args.password);
     let Some(size) = req.volume_size.filter(|v| *v > 0) else {
         two_passes(req.dest, cwd, names, args, &plan, cancel, on_progress)?;
         return check(req.dest);
@@ -308,9 +308,10 @@ fn create_planned(
     let result = (|| {
         let mut progress = |p: Progress| on_progress(Progress { percent: p.percent * 0.6, ..p });
         two_passes(&whole, cwd, names, &one, &plan, cancel, &mut progress)?;
-        check(&whole)?;
+        let warning = check(&whole)?;
         let mut progress = |p: Progress| on_progress(Progress { percent: 60.0 + p.percent * 0.4, ..p });
-        cut_into_volumes(&whole, req.dest, size, cancel, &mut progress)
+        cut_into_volumes(&whole, req.dest, size, cancel, &mut progress)?;
+        Ok(warning)
     })();
     let _ = std::fs::remove_file(&whole);
     let _ = std::fs::remove_file(with_suffix(&whole, ".tmp"));
@@ -418,18 +419,39 @@ fn two_passes(
     result
 }
 
-/// Never report success for an archive that is missing files.
-fn check_complete(archive: &Path, plan: &content::Split, password: Option<&str>) -> EngineResult<()> {
+/// Never report success for an archive that is missing files. Files that
+/// were deleted or moved while the job ran (such as a download's temporary
+/// file) only give a warning: the archive has everything that still exists.
+fn check_complete(archive: &Path, cwd: &Path, plan: &content::Split, password: Option<&str>) -> EngineResult<Option<String>> {
     let listing = sevenzip::list(archive, password)?;
     let have: std::collections::HashSet<String> =
         listing.entries.iter().filter(|e| !e.is_dir).map(|e| e.path.to_lowercase()).collect();
-    let missing = plan.stored.iter().chain(&plan.others).filter(|p| !have.contains(&clean_path(p).to_lowercase())).count();
-    if missing > 0 {
+    let missing: Vec<&String> =
+        plan.stored.iter().chain(&plan.others).filter(|p| !have.contains(&clean_path(p).to_lowercase())).collect();
+    let (gone, unreadable): (Vec<&String>, Vec<&String>) = missing.into_iter().partition(|p| !cwd.join(p).exists());
+    let quote = |files: &[&String]| {
+        let mut names: Vec<String> = files.iter().take(3).map(|p| format!("\"{p}\"")).collect();
+        if files.len() > 3 {
+            names.push(format!("and {} more", files.len() - 3));
+        }
+        names.join(", ")
+    };
+    if !unreadable.is_empty() {
         return Err(EngineError::Failed(format!(
-            "{missing} of the selected files did not make it into the archive. Check that every file can be read (none open in another program) and try again."
+            "{} of the selected files could not be added, so the archive was not kept: {}. Check that these files can be opened (not in use by another program, not blocked by antivirus) and try again.",
+            unreadable.len(),
+            quote(&unreadable)
         )));
     }
-    Ok(())
+    Ok((!gone.is_empty()).then(|| {
+        format!(
+            "{} {} deleted or moved while the archive was being made, so {} not in it: {}. Everything else was added.",
+            gone.len(),
+            if gone.len() == 1 { "file was" } else { "files were" },
+            if gone.len() == 1 { "it is" } else { "they are" },
+            quote(&gone)
+        )
+    }))
 }
 
 /// Sources that share a parent folder are passed by name from that folder, so
@@ -472,7 +494,7 @@ pub fn add_to(
     password: Option<&str>,
     cancel: &CancelToken,
     on_progress: ProgressFn,
-) -> EngineResult<()> {
+) -> EngineResult<Option<String>> {
     if sources.is_empty() {
         return Err(EngineError::Failed("Nothing to add.".into()));
     }
@@ -496,7 +518,7 @@ fn add_files(
     password: Option<&str>,
     cancel: &CancelToken,
     on_progress: ProgressFn,
-) -> EngineResult<()> {
+) -> EngineResult<Option<String>> {
     let format = format_of(archive)?;
     let args = sevenzip::CreateArgs { sfx: false, format, level, password, encrypt_names: false, volume_size: None };
     let inside = clean_path(inside);
@@ -548,12 +570,12 @@ fn add_planned(
     args: &sevenzip::CreateArgs,
     cancel: &CancelToken,
     on_progress: ProgressFn,
-) -> EngineResult<()> {
+) -> EngineResult<Option<String>> {
     let can_split = matches!(args.format, CreateFormat::SevenZ | CreateFormat::Zip)
         && args.level != Level::Store
         && names.iter().all(|n| Path::new(n).is_relative());
     if !can_split {
-        return sevenzip::add(archive, cwd, names, args, cancel, on_progress);
+        return sevenzip::add(archive, cwd, names, args, cancel, on_progress).map(|()| None);
     }
     let plan = content::split(cwd, names, cancel)?;
     // Every pass copies the whole archive, so with a mix of files a second
@@ -563,10 +585,10 @@ fn add_planned(
     if plan.stored_bytes < SPLIT_MIN_BYTES || !worth_it {
         let total = plan.stored_bytes + plan.other_bytes;
         let mut progress = |p: Progress| on_progress(with_bytes(p, total));
-        return sevenzip::add(archive, cwd, names, args, cancel, &mut progress);
+        return sevenzip::add(archive, cwd, names, args, cancel, &mut progress).map(|()| None);
     }
     two_passes(archive, cwd, names, args, &plan, cancel, on_progress)?;
-    check_complete(archive, &plan, args.password)
+    check_complete(archive, cwd, &plan, args.password)
 }
 
 fn link_or_copy(src: &Path, dst: &Path) -> EngineResult<()> {
@@ -669,7 +691,7 @@ pub fn convert(
         create(&req, cancel, &mut |p: Progress| on_progress(Progress { percent: 50.0 + p.percent * 0.5, current: p.current, bytes: None }))
     })();
     let _ = std::fs::remove_dir_all(&tmp);
-    result.map(|()| dest)
+    result.map(|_| dest)
 }
 
 /// Turns an existing 7z archive into a self-extracting .exe by putting the
@@ -840,6 +862,38 @@ mod tests {
         let l = list(&cut, None).unwrap();
         assert!(!l.entries.is_empty());
         assert!(l.problems.iter().any(|p| p.contains("ends too early")), "{:?}", l.problems);
+    }
+
+    #[test]
+    fn vanished_files_warn_and_unreadable_files_fail() {
+        if sevenzip::engine().is_err() {
+            eprintln!("7-Zip not found, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cwd = dir.path().join("src");
+        std::fs::create_dir_all(cwd.join("f")).unwrap();
+        std::fs::write(cwd.join("f/a.txt"), "a").unwrap();
+        let arc = dir.path().join("a.7z");
+        let args = sevenzip::CreateArgs {
+            sfx: false,
+            format: CreateFormat::SevenZ,
+            level: Level::Fast,
+            password: None,
+            encrypt_names: false,
+            volume_size: None,
+        };
+        sevenzip::add(&arc, &cwd, &["f".to_string()], &args, &CancelToken::default(), &mut |_| {}).unwrap();
+        // A download's temporary file that was counted, then disappeared.
+        let plan = content::Split { others: vec!["f/a.txt".into(), "f/download.tmp".into()], ..Default::default() };
+        let warning = check_complete(&arc, &cwd, &plan, None).unwrap().expect("a warning");
+        assert!(warning.contains("download.tmp"), "{warning}");
+        // A file that is still there but didn't get in stops the job.
+        std::fs::write(cwd.join("f/download.tmp"), "x").unwrap();
+        let err = check_complete(&arc, &cwd, &plan, None).unwrap_err().to_string();
+        assert!(err.contains("download.tmp") && err.contains("not kept"), "{err}");
+        let all = content::Split { others: vec!["f/a.txt".into()], ..Default::default() };
+        assert_eq!(check_complete(&arc, &cwd, &all, None).unwrap(), None);
     }
 
     /// Videos are stored, text is compressed, and every file arrives.

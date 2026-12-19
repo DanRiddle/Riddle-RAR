@@ -394,11 +394,11 @@ fn start_create(app: AppHandle, req: CreateRequestDto) -> u64 {
             volume_size: req.volume_size,
             sfx: req.sfx,
         };
-        engine::create(&r, cancel, progress)?;
+        let warning = engine::create(&r, cancel, progress)?;
         // A split archive starts at "name.7z.001".
         let first = engine::volume_path(r.dest, 1);
         let output = (!r.dest.exists() && first.exists()).then(|| first.to_string_lossy().to_string());
-        Ok(JobDone { output, ..Default::default() })
+        Ok(JobDone { output, warning, ..Default::default() })
     })
 }
 
@@ -612,8 +612,9 @@ fn start_add(app: AppHandle, archive: String, sources: Vec<String>, inside: Stri
     };
     jobs::spawn(&app, spec, move |cancel, progress| {
         let sources: Vec<PathBuf> = sources.iter().map(PathBuf::from).collect();
-        engine::add_to(Path::new(&archive), &sources, &inside, level, pw(&password), cancel, &mut *progress)?;
-        engine::recovery::refresh(Path::new(&archive), cancel, progress)
+        let warning = engine::add_to(Path::new(&archive), &sources, &inside, level, pw(&password), cancel, &mut *progress)?;
+        engine::recovery::refresh(Path::new(&archive), cancel, progress)?;
+        Ok(JobDone { warning, ..Default::default() })
     })
 }
 
