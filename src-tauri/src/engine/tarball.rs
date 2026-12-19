@@ -233,10 +233,10 @@ pub fn extract(
         let pct = if all_bytes == 0 { 0.0 } else { (done_bytes as f32 / all_bytes as f32 * 100.0).min(99.0) };
         if (pct - last_pct).abs() >= 0.5 {
             last_pct = pct;
-            on_progress(Progress { percent: pct, current: Some(path.clone()) });
+            on_progress(Progress { percent: pct, current: Some(path.clone()), bytes: None });
         }
     }
-    on_progress(Progress { percent: 100.0, current: None });
+    on_progress(Progress { percent: 100.0, current: None, bytes: None });
     Ok(())
 }
 
@@ -271,7 +271,7 @@ impl<R: Read> Read for ProgressReader<'_, '_, R> {
         let pct = (*self.done as f32 / self.total.max(1) as f32 * 100.0).min(99.5);
         if pct - *self.last >= 0.5 {
             *self.last = pct;
-            (self.on_progress)(Progress { percent: pct, current: Some(self.name.clone()) });
+            (self.on_progress)(Progress { percent: pct, current: Some(self.name.clone()), bytes: None });
         }
         Ok(n)
     }
@@ -383,7 +383,7 @@ pub fn create(
                 std::fs::remove_file(dest)?;
             }
             std::fs::rename(&tmp, dest)?;
-            on_progress(Progress { percent: 100.0, current: None });
+            on_progress(Progress { percent: 100.0, current: None, bytes: None });
             Ok(())
         }
         Err(e) => {

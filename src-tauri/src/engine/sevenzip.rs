@@ -354,7 +354,7 @@ pub fn parse_progress(token: &str) -> Option<Progress> {
         .map(|(_, f)| f.trim().to_string())
         .or_else(|| rest.strip_prefix("- ").map(|f| f.trim().to_string()))
         .filter(|f| !f.is_empty());
-    Some(Progress { percent, current })
+    Some(Progress { percent, current, bytes: None })
 }
 
 fn overwrite_switch(o: Overwrite) -> &'static str {

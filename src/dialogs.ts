@@ -458,7 +458,7 @@ export async function createDialog(
     const level = segmented<Level>(
       [
         { value: "fast", label: "Fast", hint: "Quickest" },
-        { value: "balanced", label: "Balanced", hint: "Recommended" },
+        { value: "balanced", label: "Smart", hint: "Recommended" },
         { value: "smallest", label: "Smallest", hint: "Slowest" },
         { value: "store", label: "Store", hint: "No compression" },
       ],
@@ -551,7 +551,7 @@ export async function createDialog(
         h("div", { class: "field" }, h("label", {}, "Save as"), h("div", { class: "row-input" }, dest, browse)),
         h("div", { class: "field" }, h("label", {}, "Profile"), h("div", { class: "row-input" }, profileSel, saveProfile)),
         h("div", { class: "field" }, h("span", { class: "label" }, "Format"), fmt.el),
-        h("div", { class: "field" }, h("span", { class: "label" }, "Compression"), level.el),
+        h("div", { class: "field" }, h("span", { class: "label" }, "Compression"), level.el, h("p", { class: "hint" }, "Videos, photos and other files that are already compressed are stored as they are, so they go in fast. The rest is compressed.")),
         (advanced.append(
           h("summary", {}, "Password, splitting and self-extracting"),
           h("div", { style: "display:grid;gap:14px" }, pw.el, encRow, pwNote, h("div", { class: "field" }, h("label", {}, "Split into parts"), volume), sfxRow),

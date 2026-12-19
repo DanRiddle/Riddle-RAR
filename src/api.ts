@@ -73,6 +73,8 @@ export interface BatchItem {
   ok: boolean;
   output: string | null;
   error: string | null;
+  /** It worked, but the archive is incomplete or damaged. */
+  warning: string | null;
   usedSavedPassword: boolean;
 }
 
@@ -156,6 +158,8 @@ export interface JobEvent {
   title: string;
   state: "running" | "done" | "failed" | "cancelled";
   percent: number;
+  /** Bytes handled so far, when known. */
+  bytes: number | null;
   current: string | null;
   error: string | null;
   errorKind: string | null;
@@ -163,6 +167,8 @@ export interface JobEvent {
   archive: string | null;
   /** Report from scan, verify, checksum, benchmark and batch jobs. */
   result: unknown;
+  /** The job worked, but the archive is incomplete or damaged. */
+  warning: string | null;
 }
 
 export interface CmdError {

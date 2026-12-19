@@ -216,11 +216,7 @@ pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn
         encrypt_names: req.encrypt_names,
         volume_size: req.volume_size,
     };
-    let result = if worth_splitting(req, &cwd) {
-        create_split(req.dest, &cwd, &names, &args, cancel, on_progress)
-    } else {
-        sevenzip::add(req.dest, &cwd, &names, &args, cancel, on_progress)
-    };
+    let result = create_planned(req, &cwd, &names, &args, cancel, on_progress);
     if result.is_err() {
         let _ = std::fs::remove_file(req.dest);
     }
@@ -230,62 +226,168 @@ pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn
 /// Below this much already-compressed data a second pass isn't worth it.
 const SPLIT_MIN_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Two passes need an archive that can be updated (no volumes, no SFX), a
-/// level that compresses, and sources named relative to one folder.
-fn worth_splitting(req: &CreateRequest, cwd: &Path) -> bool {
-    matches!(req.format, CreateFormat::SevenZ | CreateFormat::Zip)
-        && req.level != Level::Store
-        && !req.sfx
-        && req.volume_size.is_none()
-        && req.sources.iter().all(|s| s.parent() == Some(cwd))
-}
-
 /// Videos, photos, music and archives barely shrink but take most of the
-/// time to compress. Compress everything else first, then add those files
-/// stored as they are. On a folder of videos this is about 5 times faster
-/// than compressing everything, at practically the same size.
-fn create_split(
-    dest: &Path,
+/// time to compress. So compress everything else first, then add those files
+/// stored as they are.
+fn create_planned(
+    req: &CreateRequest,
     cwd: &Path,
     names: &[String],
     args: &sevenzip::CreateArgs,
     cancel: &CancelToken,
     on_progress: ProgressFn,
 ) -> EngineResult<()> {
-    let plan = content::split(cwd, names);
-    if plan.stored_bytes < SPLIT_MIN_BYTES {
-        return sevenzip::add(dest, cwd, names, args, cancel, on_progress);
+    // Two passes need a format with levels, and sources named relative to one folder.
+    let can_split = matches!(req.format, CreateFormat::SevenZ | CreateFormat::Zip)
+        && req.level != Level::Store
+        && req.sources.iter().all(|s| s.parent() == Some(cwd));
+    if !can_split {
+        return sevenzip::add(req.dest, cwd, names, args, cancel, on_progress);
     }
+    let plan = content::split(cwd, names, cancel)?;
+    if plan.stored_bytes < SPLIT_MIN_BYTES {
+        let total = plan.stored_bytes + plan.other_bytes;
+        let mut progress = |p: Progress| on_progress(with_bytes(p, total));
+        return sevenzip::add(req.dest, cwd, names, args, cancel, &mut progress);
+    }
+    let check = |archive: &Path| check_complete(archive, &plan, args.password);
+    let Some(size) = req.volume_size.filter(|v| *v > 0) else {
+        two_passes(req.dest, cwd, names, args, &plan, cancel, on_progress)?;
+        return check(req.dest);
+    };
+    // 7-Zip can't update a split archive, so make one file and cut it up.
+    let first = volume_path(req.dest, 1);
+    if first.exists() {
+        return Err(EngineError::Failed(format!("{} already exists. Delete or rename the old parts first.", first.display())));
+    }
+    let mut whole = req.dest.as_os_str().to_owned();
+    whole.push(".partial");
+    let whole = PathBuf::from(whole);
+    let _ = std::fs::remove_file(&whole);
+    let one = sevenzip::CreateArgs { volume_size: None, ..*args };
+    let result = (|| {
+        let mut progress = |p: Progress| on_progress(Progress { percent: p.percent * 0.6, ..p });
+        two_passes(&whole, cwd, names, &one, &plan, cancel, &mut progress)?;
+        check(&whole)?;
+        let mut progress = |p: Progress| on_progress(Progress { percent: 60.0 + p.percent * 0.4, ..p });
+        cut_into_volumes(&whole, req.dest, size, cancel, &mut progress)
+    })();
+    let _ = std::fs::remove_file(&whole);
+    result
+}
+
+fn with_bytes(p: Progress, total: u64) -> Progress {
+    Progress { bytes: Some((f64::from(p.percent) / 100.0 * total as f64) as u64), ..p }
+}
+
+/// `photos.7z` part 2 is `photos.7z.002`.
+pub fn volume_path(dest: &Path, number: u64) -> PathBuf {
+    let mut s = dest.as_os_str().to_owned();
+    s.push(format!(".{number:03}"));
+    PathBuf::from(s)
+}
+
+/// Cuts `whole` into parts of `size` bytes, the same plain split 7-Zip makes.
+/// Works from the end and shortens the file as it goes, so it needs free
+/// space for one extra part only, and the first part is never copied.
+fn cut_into_volumes(whole: &Path, dest: &Path, size: u64, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
+    use std::io::{Read, Seek, SeekFrom, Write};
+    let total = std::fs::metadata(whole)?.len();
+    let parts = total.div_ceil(size).max(1);
+    let mut made: Vec<PathBuf> = Vec::new();
+    let result = (|| -> EngineResult<()> {
+        let mut src = std::fs::OpenOptions::new().read(true).write(true).open(whole)?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut copied = 0u64;
+        for n in (2..=parts).rev() {
+            let start = (n - 1) * size;
+            let path = volume_path(dest, n);
+            let mut out = std::fs::OpenOptions::new().write(true).create_new(true).open(&path).map_err(|e| {
+                EngineError::Failed(format!("Couldn't write {}: {e}", path.display()))
+            })?;
+            made.push(path);
+            src.seek(SeekFrom::Start(start))?;
+            loop {
+                cancel.check()?;
+                let got = src.read(&mut buf)?;
+                if got == 0 {
+                    break;
+                }
+                out.write_all(&buf[..got])?;
+                copied += got as u64;
+                on_progress(Progress {
+                    percent: copied as f32 / total as f32 * 100.0,
+                    current: Some(format!("Splitting into {parts} parts")),
+                    bytes: None,
+                });
+            }
+            out.flush()?;
+            src.set_len(start)?;
+        }
+        drop(src);
+        std::fs::rename(whole, volume_path(dest, 1))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        for p in made {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+    result
+}
+
+/// Compresses `plan.others` and stores `plan.stored` in one archive, which may
+/// already exist.
+fn two_passes(
+    dest: &Path,
+    cwd: &Path,
+    names: &[String],
+    args: &sevenzip::CreateArgs,
+    plan: &content::Split,
+    cancel: &CancelToken,
+    on_progress: ProgressFn,
+) -> EngineResult<()> {
     // Compressing is slower per byte than storing; weigh the passes for a
     // smoother progress bar.
     let work_first = plan.other_bytes as f32 * 4.0;
-    let first_share = if plan.other_files == 0 { 0.0 } else { work_first / (work_first + plan.stored_bytes as f32) };
+    let first_share = if plan.others.is_empty() { 0.0 } else { work_first / (work_first + plan.stored_bytes as f32) };
     // Both passes name the stored files exactly, one path per line. Wildcards
     // such as "*.zip" would also match a folder called "old backup.zip" and
     // silently leave out everything inside it.
     let list = unique_dir(&std::env::temp_dir(), "riddlerar-list").with_extension("txt");
     std::fs::write(&list, plan.stored.join("\n"))?;
-    let r = (|| {
-        if plan.other_files > 0 {
-            let mut progress = |p: Progress| on_progress(Progress { percent: p.percent * first_share, current: p.current });
+    let result = (|| {
+        if !plan.others.is_empty() {
+            let mut progress = |p: Progress| {
+                let p = with_bytes(p, plan.other_bytes);
+                on_progress(Progress { percent: p.percent * first_share, ..p })
+            };
             let exclude = ["-scsUTF-8".to_string(), format!("-x@{}", list.display())];
             sevenzip::add_with(dest, cwd, names, args, &exclude, cancel, &mut progress)?;
         }
         cancel.check()?;
-        let stored = sevenzip::CreateArgs { level: Level::Store, ..*args };
+        // The first pass already put the self-extractor in front.
+        let sfx = args.sfx && plan.others.is_empty();
+        let stored = sevenzip::CreateArgs { level: Level::Store, sfx, ..*args };
         let mut progress = |p: Progress| {
-            on_progress(Progress { percent: first_share * 100.0 + p.percent * (1.0 - first_share), current: p.current })
+            let bytes = with_bytes(p.clone(), plan.stored_bytes).bytes.map(|b| b + plan.other_bytes);
+            on_progress(Progress { percent: first_share * 100.0 + p.percent * (1.0 - first_share), current: p.current, bytes })
         };
         sevenzip::add_list(dest, cwd, &list, &stored, cancel, &mut progress)
     })();
     let _ = std::fs::remove_file(&list);
-    r?;
-    // Never report success for an archive that is missing files.
-    let expected = plan.other_files + plan.stored.len() as u64;
-    let got = sevenzip::list(dest, args.password)?.entries.iter().filter(|e| !e.is_dir).count() as u64;
-    if got != expected {
+    result
+}
+
+/// Never report success for an archive that is missing files.
+fn check_complete(archive: &Path, plan: &content::Split, password: Option<&str>) -> EngineResult<()> {
+    let listing = sevenzip::list(archive, password)?;
+    let have: std::collections::HashSet<String> =
+        listing.entries.iter().filter(|e| !e.is_dir).map(|e| e.path.to_lowercase()).collect();
+    let missing = plan.stored.iter().chain(&plan.others).filter(|p| !have.contains(&clean_path(p).to_lowercase())).count();
+    if missing > 0 {
         return Err(EngineError::Failed(format!(
-            "The archive has {got} files but {expected} were selected, so it was not kept. Check that every file can be read (none open in another program) and try again."
+            "{missing} of the selected files did not make it into the archive. Check that every file can be read (none open in another program) and try again."
         )));
     }
     Ok(())
@@ -322,25 +424,30 @@ fn format_of(archive: &Path) -> EngineResult<CreateFormat> {
 }
 
 /// Adds files or folders to an existing archive, inside folder `inside`.
+#[allow(clippy::too_many_arguments)]
 pub fn add_to(
     archive: &Path,
     sources: &[PathBuf],
     inside: &str,
+    level: Level,
     password: Option<&str>,
     cancel: &CancelToken,
     on_progress: ProgressFn,
 ) -> EngineResult<()> {
+    if sources.is_empty() {
+        return Err(EngineError::Failed("Nothing to add.".into()));
+    }
     let format = format_of(archive)?;
-    let args = sevenzip::CreateArgs { sfx: false, format, level: Level::Balanced, password, encrypt_names: false, volume_size: None };
+    let args = sevenzip::CreateArgs { sfx: false, format, level, password, encrypt_names: false, volume_size: None };
     let inside = clean_path(inside);
     if inside.is_empty() {
         let (cwd, names) = relative_sources(sources);
-        return sevenzip::add(archive, &cwd, &names, &args, cancel, on_progress);
+        return add_planned(archive, &cwd, &names, &args, cancel, on_progress);
     }
     // 7-Zip stores paths relative to its working folder, so build the target
     // folder structure in a staging area (hard links, so no data is copied on
     // the same drive) and add its top folder.
-    let staging = unique_dir(&std::env::temp_dir(), "riddlerar-add");
+    let staging = unique_dir(&staging_parent(&sources[0]), ".riddlerar-add");
     let result = (|| {
         let target = tarball::safe_join(&staging, &inside)
             .ok_or_else(|| EngineError::Failed("Invalid folder inside the archive.".into()))?;
@@ -350,10 +457,56 @@ pub fn add_to(
             link_or_copy(s, &target.join(name))?;
         }
         let top = inside.split('/').next().unwrap_or(&inside).to_string();
-        sevenzip::add(archive, &staging, &[top], &args, cancel, on_progress)
+        add_planned(archive, &staging, &[top], &args, cancel, on_progress)
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result
+}
+
+/// Hard links only work within one drive. When the files are on another drive
+/// than the temp folder, stage next to them so big files aren't copied.
+fn staging_parent(source: &Path) -> PathBuf {
+    let temp = std::env::temp_dir();
+    let Some(parent) = source.parent() else { return temp };
+    if parent.components().next() == temp.components().next() {
+        return temp;
+    }
+    let probe = unique_dir(parent, ".riddlerar-probe");
+    if std::fs::create_dir(&probe).is_ok() {
+        let _ = std::fs::remove_dir(&probe);
+        parent.to_path_buf()
+    } else {
+        temp
+    }
+}
+
+/// Like [`create_planned`], for an archive that already has files in it.
+fn add_planned(
+    archive: &Path,
+    cwd: &Path,
+    names: &[String],
+    args: &sevenzip::CreateArgs,
+    cancel: &CancelToken,
+    on_progress: ProgressFn,
+) -> EngineResult<()> {
+    let can_split = matches!(args.format, CreateFormat::SevenZ | CreateFormat::Zip)
+        && args.level != Level::Store
+        && names.iter().all(|n| Path::new(n).is_relative());
+    if !can_split {
+        return sevenzip::add(archive, cwd, names, args, cancel, on_progress);
+    }
+    let plan = content::split(cwd, names, cancel)?;
+    // Every pass copies the whole archive, so with a mix of files a second
+    // pass into a huge archive would cost more than it saves.
+    let current = std::fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
+    let worth_it = plan.others.is_empty() || current < plan.stored_bytes.saturating_mul(4);
+    if plan.stored_bytes < SPLIT_MIN_BYTES || !worth_it {
+        let total = plan.stored_bytes + plan.other_bytes;
+        let mut progress = |p: Progress| on_progress(with_bytes(p, total));
+        return sevenzip::add(archive, cwd, names, args, cancel, &mut progress);
+    }
+    two_passes(archive, cwd, names, args, &plan, cancel, on_progress)?;
+    check_complete(archive, &plan, args.password)
 }
 
 fn link_or_copy(src: &Path, dst: &Path) -> EngineResult<()> {
@@ -436,7 +589,7 @@ pub fn convert(
     let tmp = unique_dir(&std::env::temp_dir(), "riddlerar-convert");
     let result = (|| {
         extract_raw(archive, &tmp, &[], password, Overwrite::Overwrite, cancel, &mut |p: Progress| {
-            on_progress(Progress { percent: p.percent * 0.5, current: p.current })
+            on_progress(Progress { percent: p.percent * 0.5, current: p.current, bytes: None })
         })?;
         let mut sources: Vec<PathBuf> = std::fs::read_dir(&tmp)?.filter_map(Result::ok).map(|e| e.path()).collect();
         sources.sort();
@@ -453,7 +606,7 @@ pub fn convert(
             volume_size: None,
             sfx: false,
         };
-        create(&req, cancel, &mut |p: Progress| on_progress(Progress { percent: 50.0 + p.percent * 0.5, current: p.current }))
+        create(&req, cancel, &mut |p: Progress| on_progress(Progress { percent: 50.0 + p.percent * 0.5, current: p.current, bytes: None }))
     })();
     let _ = std::fs::remove_dir_all(&tmp);
     result.map(|()| dest)
@@ -524,7 +677,7 @@ pub fn checksum(path: &Path, cancel: &CancelToken, on_progress: ProgressFn) -> E
         crc.update(&buf[..n]);
         sha.update(&buf[..n]);
         done += n as u64;
-        on_progress(Progress { percent: done as f32 / size.max(1) as f32 * 100.0, current: None });
+        on_progress(Progress { percent: done as f32 / size.max(1) as f32 * 100.0, current: None, bytes: None });
     }
     Ok(Checksums {
         path: path.to_string_lossy().to_string(),
@@ -616,6 +769,12 @@ mod tests {
         assert_eq!(l.problems.len(), 1, "{:?}", l.problems);
         assert!(l.problems[0].contains("can't be read"), "{:?}", l.problems);
 
+        let report = batch::test_many(&[good.clone(), padded.clone()], &[], &CancelToken::default(), &mut |_| {}).unwrap();
+        assert!(report.items[0].warning.is_none() && report.items[1].ok && report.items[1].warning.is_some(), "{report:?}");
+        let to = batch::BatchDest::Into(dir.path().join("batch-out"));
+        let report = batch::extract_many(&[padded.clone()], &to, Overwrite::Overwrite, &[], &CancelToken::default(), &mut |_| {}).unwrap();
+        assert!(report.items[0].warning.is_some(), "{report:?}");
+
         let cut = dir.path().join("cut.zip");
         std::fs::write(&cut, &bytes[..bytes.len() * 2 / 3]).unwrap();
         let l = list(&cut, None).unwrap();
@@ -685,6 +844,174 @@ mod tests {
         }
     }
 
+    /// A folder with a 20 MB "video", text, a folder named like an archive,
+    /// a Persian name and TypeScript code. Returns the folder and the video data.
+    fn mixed_folder(dir: &Path) -> (PathBuf, Vec<u8>) {
+        let src = dir.join("Mixed");
+        std::fs::create_dir_all(src.join("old backup.zip")).unwrap();
+        std::fs::create_dir_all(src.join("empty")).unwrap();
+        let mut x: u64 = 0x9E37_79B9_7F4A_7C15;
+        let noise: Vec<u8> = (0..20 * 1024 * 1024)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        std::fs::write(src.join("clip.mp4"), &noise).unwrap();
+        std::fs::write(src.join("game.pak"), &noise[..6 * 1024 * 1024]).unwrap();
+        std::fs::write(src.join("old backup.zip/letter.txt"), "letter ".repeat(1000)).unwrap();
+        std::fs::write(src.join("\u{641}\u{6cc}\u{644}\u{645}.txt"), "persian ".repeat(1000)).unwrap();
+        std::fs::write(src.join("main.ts"), "const a = 1;\n".repeat(5000)).unwrap();
+        (src, noise)
+    }
+
+    fn assert_mixed_arrived(out: &Path, noise: &[u8]) {
+        assert!(std::fs::read(out.join("clip.mp4")).unwrap() == noise);
+        assert!(std::fs::read(out.join("game.pak")).unwrap() == noise[..6 * 1024 * 1024]);
+        assert_eq!(std::fs::read_to_string(out.join("old backup.zip/letter.txt")).unwrap(), "letter ".repeat(1000));
+        assert_eq!(std::fs::read_to_string(out.join("\u{641}\u{6cc}\u{644}\u{645}.txt")).unwrap(), "persian ".repeat(1000));
+        assert_eq!(std::fs::read_to_string(out.join("main.ts")).unwrap().len(), 65_000);
+    }
+
+    fn method(l: &Listing, path: &str) -> String {
+        l.entries.iter().find(|e| e.path == path).unwrap_or_else(|| panic!("{path} missing")).method.clone().unwrap_or_default()
+    }
+
+    fn is_stored(m: &str) -> bool {
+        m.contains("Copy") || m.contains("Store")
+    }
+
+    /// Split archives also store videos, and 7-Zip reads the parts we cut.
+    #[test]
+    fn split_archives_store_media() {
+        if sevenzip::engine().is_err() {
+            eprintln!("7-Zip not found, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (src, noise) = mixed_folder(dir.path());
+        let cancel = CancelToken::default();
+        for (format, ext) in [(CreateFormat::SevenZ, "7z"), (CreateFormat::Zip, "zip")] {
+            let dest = dir.path().join(format!("parts.{ext}"));
+            let size = 5 * 1024 * 1024;
+            let sources = [src.clone()];
+            let req = CreateRequest {
+                dest: &dest,
+                sources: &sources,
+                format,
+                level: Level::Balanced,
+                password: Some("pw"),
+                encrypt_names: true,
+                volume_size: Some(size),
+                sfx: false,
+            };
+            create(&req, &cancel, &mut |p| assert!(p.percent <= 100.0)).unwrap();
+            let len = |n| std::fs::metadata(volume_path(&dest, n)).unwrap().len();
+            assert_eq!((len(1), len(5)), (size, size));
+            assert!(len(6) < size && !volume_path(&dest, 7).exists());
+            assert!(!dest.exists() && !dir.path().join(format!("parts.{ext}.partial")).exists());
+            let first = volume_path(&dest, 1);
+            let l = list(&first, Some("pw")).unwrap();
+            assert!(is_stored(&method(&l, "Mixed/clip.mp4")) && is_stored(&method(&l, "Mixed/game.pak")));
+            assert!(!is_stored(&method(&l, "Mixed/main.ts")));
+            let out = dir.path().join(format!("out-{ext}"));
+            extract(&first, &out, &[], "", Some("pw"), Overwrite::Overwrite, &cancel, &mut |_| {}).unwrap();
+            assert_mixed_arrived(&out.join("Mixed"), &noise);
+            // Never mixes new parts with old ones.
+            assert!(create(&req, &cancel, &mut |_| {}).is_err());
+            assert_eq!(len(1), size);
+        }
+    }
+
+    /// Self-extracting files keep the extractor in front after the second pass.
+    #[test]
+    fn self_extracting_archives_store_media() {
+        let Ok(module) = sevenzip::sfx_module() else {
+            eprintln!("7z.sfx not found, skipping");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let (src, noise) = mixed_folder(dir.path());
+        let cancel = CancelToken::default();
+        let dest = dir.path().join("setup.exe");
+        let sources = [src.clone()];
+        let only_video = [src.join("clip.mp4")];
+        for (sources, inner) in [(&sources[..], "Mixed/clip.mp4"), (&only_video[..], "clip.mp4")] {
+            let req = CreateRequest {
+                dest: &dest,
+                sources,
+                format: CreateFormat::SevenZ,
+                level: Level::Balanced,
+                password: None,
+                encrypt_names: false,
+                volume_size: None,
+                sfx: true,
+            };
+            create(&req, &cancel, &mut |_| {}).unwrap();
+            let stub = std::fs::read(&module).unwrap();
+            assert!(std::fs::read(&dest).unwrap().starts_with(&stub), "the extractor is no longer in front");
+            let l = list(&dest, None).unwrap();
+            assert!(is_stored(&method(&l, inner)));
+            assert!(l.problems.is_empty(), "{:?}", l.problems);
+        }
+        let req = CreateRequest {
+            dest: &dest, sources: &sources, format: CreateFormat::SevenZ, level: Level::Balanced,
+            password: None, encrypt_names: false, volume_size: None, sfx: true,
+        };
+        create(&req, &cancel, &mut |_| {}).unwrap();
+        let out = dir.path().join("out");
+        extract(&dest, &out, &[], "", None, Overwrite::Overwrite, &cancel, &mut |_| {}).unwrap();
+        assert_mixed_arrived(&out.join("Mixed"), &noise);
+    }
+
+    /// Adding to an archive stores videos too, keeps what was there, and keeps
+    /// hidden names hidden.
+    #[test]
+    fn adding_stores_media() {
+        if sevenzip::engine().is_err() {
+            eprintln!("7-Zip not found, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (src, noise) = mixed_folder(dir.path());
+        let first = dir.path().join("first.txt");
+        std::fs::write(&first, "already here").unwrap();
+        let cancel = CancelToken::default();
+        for (format, ext) in [(CreateFormat::SevenZ, "7z"), (CreateFormat::Zip, "zip")] {
+            for inside in ["", "some/folder"] {
+                let arc = dir.path().join(format!("add{}.{ext}", inside.len()));
+                let sources = [first.clone()];
+                let req = CreateRequest {
+                    dest: &arc,
+                    sources: &sources,
+                    format,
+                    level: Level::Balanced,
+                    password: Some("pw"),
+                    encrypt_names: true,
+                    volume_size: None,
+                    sfx: false,
+                };
+                create(&req, &cancel, &mut |_| {}).unwrap();
+                add_to(&arc, &[src.clone()], inside, Level::Balanced, Some("pw"), &cancel, &mut |p| assert!(p.percent <= 100.0)).unwrap();
+                let l = list(&arc, Some("pw")).unwrap();
+                let root = if inside.is_empty() { "Mixed".to_string() } else { format!("{inside}/Mixed") };
+                assert!(is_stored(&method(&l, &format!("{root}/clip.mp4"))), "{ext} {inside}");
+                assert!(!is_stored(&method(&l, &format!("{root}/main.ts"))), "{ext} {inside}");
+                if format == CreateFormat::SevenZ {
+                    assert!(matches!(list(&arc, None), Err(EngineError::PasswordRequired)));
+                }
+                let out = dir.path().join(format!("out{}{ext}", inside.len()));
+                extract(&arc, &out, &[], "", Some("pw"), Overwrite::Overwrite, &cancel, &mut |_| {}).unwrap();
+                assert_eq!(std::fs::read_to_string(out.join("first.txt")).unwrap(), "already here");
+                assert_mixed_arrived(&out.join(&root), &noise);
+            }
+        }
+        let left = std::fs::read_dir(dir.path()).unwrap().filter_map(Result::ok).any(|e| e.file_name().to_string_lossy().starts_with(".riddlerar"));
+        assert!(!left, "staging folder left behind");
+    }
+
     /// Full round trip through the real 7-Zip engine. Skipped when no engine is
     /// installed (set RIDDLERAR_7Z or put 7zz in src-tauri/bin).
     #[test]
@@ -736,7 +1063,7 @@ mod tests {
 
             // Add a file inside a subfolder, then delete it again.
             std::fs::write(dir.path().join("new.txt"), b"new").unwrap();
-            add_to(&arc, &[dir.path().join("new.txt")], "docs/sub", password, &cancel, &mut |_| {}).unwrap();
+            add_to(&arc, &[dir.path().join("new.txt")], "docs/sub", Level::Balanced, password, &cancel, &mut |_| {}).unwrap();
             let l = list(&arc, password).unwrap();
             assert!(l.entries.iter().any(|e| e.path == "docs/sub/new.txt"), "{ext}");
             delete(&arc, &["docs/sub/new.txt".into()], password, &cancel, &mut |_| {}).unwrap();

@@ -42,6 +42,13 @@ pub struct Listing {
     pub entries: Vec<Entry>,
 }
 
+impl Listing {
+    /// All problems as one message, or `None` when the archive looks fine.
+    pub fn warning(&self) -> Option<String> {
+        (!self.problems.is_empty()).then(|| self.problems.join(" "))
+    }
+}
+
 /// How to treat a file that already exists at the extraction target.
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -95,6 +102,8 @@ impl CreateFormat {
 pub struct Progress {
     pub percent: f32,
     pub current: Option<String>,
+    /// Bytes handled so far, when known, for the speed shown in the jobs panel.
+    pub bytes: Option<u64>,
 }
 
 /// Error kinds the UI reacts to differently (for example by asking for a password).

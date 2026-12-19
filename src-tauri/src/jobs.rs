@@ -25,6 +25,8 @@ pub struct JobEvent {
     /// `running`, `done`, `failed` or `cancelled`.
     pub state: String,
     pub percent: f32,
+    /// Bytes handled so far, when known.
+    pub bytes: Option<u64>,
     pub current: Option<String>,
     pub error: Option<String>,
     pub error_kind: Option<String>,
@@ -34,6 +36,8 @@ pub struct JobEvent {
     pub archive: Option<String>,
     /// Extra data some jobs return (scan report, checksums, benchmark…).
     pub result: Option<serde_json::Value>,
+    /// The job worked, but the user should know this (an incomplete archive).
+    pub warning: Option<String>,
 }
 
 /// What a finished job hands back.
@@ -42,6 +46,7 @@ pub struct JobDone {
     /// Overrides the job's output path when it is only known at the end.
     pub output: Option<String>,
     pub result: Option<serde_json::Value>,
+    pub warning: Option<String>,
 }
 
 impl From<()> for JobDone {
@@ -87,12 +92,14 @@ where
         title: spec.title,
         state: "running".into(),
         percent: 0.0,
+        bytes: None,
         current: None,
         error: None,
         error_kind: None,
         output: spec.output,
         archive: spec.archive,
         result: None,
+        warning: None,
     };
     let _ = app.emit("job", &base);
 
@@ -103,6 +110,7 @@ where
         let result = {
             let mut report = |p: Progress| {
                 last.percent = p.percent;
+                last.bytes = p.bytes;
                 if p.current.is_some() {
                     last.current = p.current;
                 }
@@ -123,6 +131,7 @@ where
                     done.output = r.output;
                 }
                 done.result = r.result;
+                done.warning = r.warning;
             }
             Err(EngineError::Cancelled) => done.state = "cancelled".into(),
             Err(e) => {

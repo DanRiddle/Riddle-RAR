@@ -571,7 +571,8 @@ async function jobFinished(ev: JobEvent): Promise<void> {
     const edited = updatedEdits.get(ev.id);
     updatedEdits.delete(ev.id);
     if (edited) toast(`Updated ${edited} in the archive.`, "ok");
-    if (ev.kind === "test") toast(`${ev.title.replace(/^Testing /, "")} is OK. No errors found.`, "ok");
+    if (ev.warning) toast(`${ev.title.replace(/^\w+ /, "")}: ${ev.warning}`, "error", 15000);
+    else if (ev.kind === "test") toast(`${ev.title.replace(/^Testing /, "")} is OK. No errors found.`, "ok");
     if (ev.kind === "extract" && wantOpen && ev.output) openInSystem(ev.output);
     if (ev.kind === "create" && ev.output) toast(`Created ${baseName(ev.output)}`, "ok");
     if (ev.kind === "convert" && ev.output) toast(`Converted to ${baseName(ev.output)}`, "ok");
