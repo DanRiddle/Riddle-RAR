@@ -25,6 +25,10 @@ Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 - **Themes:** Dark, Light, Riddle Gold, Midnight Blue, Follow Windows, plus your own.
 - No nag screens, no ads, no telemetry.
 
+### New in 2.2.2
+
+- **Sharper app icon:** drawn from the Riddle Coding vector logo at every size.
+
 ### New in 2.2.1
 
 - **Faster on videos and photos:** when you make a 7z or ZIP, files that are already compressed
