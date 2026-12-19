@@ -25,6 +25,13 @@ Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 - **Themes:** Dark, Light, Riddle Gold, Midnight Blue, Follow Windows, plus your own.
 - No nag screens, no ads, no telemetry.
 
+### New in 2.3.2
+
+- **No silent gaps:** every new archive is checked against the files you picked. If a file is locked or a
+  folder can't be opened, the job stops and names them, instead of finishing without them.
+- **Replacing an archive is safe:** the new archive is built beside the old one and only takes its
+  place when it is complete, so cancelling or a failure never costs you the old archive.
+
 ### New in 2.3.1
 
 - A file that is deleted or moved while an archive is being made (for example a download that
