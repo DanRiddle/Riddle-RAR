@@ -88,7 +88,7 @@ export class JobPanel {
       }
       case "done":
         sub = ev.warning
-          ? `Finished, but check this archive: ${ev.warning}`
+          ? `Finished with a warning: ${ev.warning}`
           : `Finished in ${formatDuration(elapsed) || "under a second"}${ev.output ? ` · ${ev.output}` : ""}`;
         break;
       case "cancelled":
