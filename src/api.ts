@@ -208,6 +208,12 @@ export const api = {
   openArchive: (path: string, password: string | null) => invoke<Listing>("open_archive", { path, password }),
   pathKind: (path: string) => invoke<{ exists: boolean; isDir: boolean; size: number }>("path_kind", { path }),
   extractTarget: (archive: string, singleRoot: boolean) => invoke<string>("extract_target", { archive, singleRoot }),
+  spaceInfo: (sources: string[], dest: string, store: boolean) =>
+    invoke<{ sourceBytes: number; leastBytes: number; destFree: number | null; sameDrive: boolean }>("space_info", {
+      sources,
+      dest,
+      store,
+    }),
   suggestArchivePath: (sources: string[], extension: string) =>
     invoke<string>("suggest_archive_path", { sources, extension }),
   startExtract: (req: {

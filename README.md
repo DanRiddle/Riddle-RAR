@@ -25,6 +25,13 @@ Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 - **Themes:** Dark, Light, Riddle Gold, Midnight Blue, Follow Windows, plus your own.
 - No nag screens, no ads, no telemetry.
 
+### Coming in 2.3
+
+- **Free space check:** creating or extracting stops before it starts if the files can't fit, and the
+  create dialog shows the size to pack and the free space on the target drive.
+- **No leftovers:** a cancelled or failed archive (including split parts) is deleted.
+- **Big backup profile:** multi-core tar.zst for very large folders.
+
 ### New in 2.2.2
 
 - **Sharper app icon:** drawn from the Riddle Coding vector logo at every size.

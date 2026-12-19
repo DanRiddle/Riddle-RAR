@@ -7,6 +7,7 @@ pub mod defender;
 pub mod model;
 pub mod recovery;
 pub mod sevenzip;
+pub mod space;
 pub mod tarball;
 
 use model::*;
@@ -39,6 +40,7 @@ pub fn extract(
     on_progress: ProgressFn,
 ) -> EngineResult<()> {
     let base = clean_path(base);
+    check_extract_space(archive, dest, items, password)?;
     std::fs::create_dir_all(dest)?;
     if base.is_empty() {
         return extract_raw(archive, dest, items, password, overwrite, cancel, on_progress);
@@ -59,6 +61,27 @@ pub fn extract(
         });
     let _ = std::fs::remove_dir_all(&staging);
     result
+}
+
+/// Stops an extraction that can't fit before any file is written. The sizes
+/// come from the archive's own listing (cheap for 7z, ZIP and RAR; skipped for
+/// compressed TAR files, which would have to be read in full to list).
+fn check_extract_space(archive: &Path, dest: &Path, items: &[String], password: Option<&str>) -> EngineResult<()> {
+    if tarball::detect(archive).is_some() {
+        return Ok(());
+    }
+    let Ok(listing) = sevenzip::list(archive, password) else {
+        return Ok(()); // The extraction itself reports why the archive can't be read.
+    };
+    let wanted = |path: &str| {
+        items.is_empty()
+            || items.iter().any(|i| {
+                let i = clean_path(i);
+                path == i || path.strip_prefix(i.as_str()).is_some_and(|rest| rest.starts_with('/'))
+            })
+    };
+    let needed: u64 = listing.entries.iter().filter(|e| !e.is_dir && wanted(&e.path)).map(|e| e.size).sum();
+    space::ensure(dest, needed)
 }
 
 fn extract_raw(
@@ -191,22 +214,49 @@ pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn
     if req.sources.is_empty() {
         return Err(EngineError::Failed("Nothing to add.".into()));
     }
+    let codec = tarball::Codec::from_format(req.format);
+    if codec.is_some() && req.password.is_some_and(|p| !p.is_empty()) {
+        return Err(EngineError::Unsupported("Compressed TAR archives cannot be password protected. Use 7z or ZIP.".into()));
+    }
+    let volume = req.volume_size.filter(|v| *v > 0);
+    // Checked before anything is written or cleaned up, so the parts of an
+    // older archive are never touched.
+    if volume.is_some() && volume_path(req.dest, 1).exists() {
+        return Err(EngineError::Failed(format!(
+            "{} already exists. Delete or rename the old parts first.",
+            volume_path(req.dest, 1).display()
+        )));
+    }
     if let Some(parent) = req.dest.parent() {
         std::fs::create_dir_all(parent)?;
+        // Cutting an archive into parts needs room for one part more.
+        let least = space::least_archive_size(space::measure(req.sources), req.level);
+        space::ensure(parent, least + volume.unwrap_or(0).min(least))?;
     }
     if req.dest.exists() {
         std::fs::remove_file(req.dest)?;
     }
     // A recovery file next to a replaced archive belongs to the old one.
     recovery::discard(req.dest);
-    if let Some(codec) = tarball::Codec::from_format(req.format) {
-        if req.password.is_some_and(|p| !p.is_empty()) {
-            return Err(EngineError::Unsupported(
-                "Compressed TAR archives cannot be password protected. Use 7z or ZIP.".into(),
-            ));
-        }
-        return tarball::create(req.dest, req.sources, codec, req.level, cancel, on_progress);
+    let result = match codec {
+        Some(codec) => tarball::create(req.dest, req.sources, codec, req.level, cancel, on_progress),
+        None => create_7z(req, cancel, on_progress),
+    };
+    if result.is_err() {
+        // Cancelled or failed: don't leave a half-written archive or parts behind.
+        space::remove_partial(req.dest);
+        let _ = std::fs::remove_file(with_suffix(req.dest, ".tmp"));
     }
+    result
+}
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut s = path.as_os_str().to_owned();
+    s.push(suffix);
+    PathBuf::from(s)
+}
+
+fn create_7z(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
     let (cwd, names) = relative_sources(req.sources);
     let args = sevenzip::CreateArgs {
         sfx: req.sfx,
@@ -216,11 +266,7 @@ pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn
         encrypt_names: req.encrypt_names,
         volume_size: req.volume_size,
     };
-    let result = create_planned(req, &cwd, &names, &args, cancel, on_progress);
-    if result.is_err() {
-        let _ = std::fs::remove_file(req.dest);
-    }
-    result
+    create_planned(req, &cwd, &names, &args, cancel, on_progress)
 }
 
 /// Below this much already-compressed data a second pass isn't worth it.
@@ -256,13 +302,7 @@ fn create_planned(
         return check(req.dest);
     };
     // 7-Zip can't update a split archive, so make one file and cut it up.
-    let first = volume_path(req.dest, 1);
-    if first.exists() {
-        return Err(EngineError::Failed(format!("{} already exists. Delete or rename the old parts first.", first.display())));
-    }
-    let mut whole = req.dest.as_os_str().to_owned();
-    whole.push(".partial");
-    let whole = PathBuf::from(whole);
+    let whole = with_suffix(req.dest, ".partial");
     let _ = std::fs::remove_file(&whole);
     let one = sevenzip::CreateArgs { volume_size: None, ..*args };
     let result = (|| {
@@ -273,6 +313,7 @@ fn create_planned(
         cut_into_volumes(&whole, req.dest, size, cancel, &mut progress)
     })();
     let _ = std::fs::remove_file(&whole);
+    let _ = std::fs::remove_file(with_suffix(&whole, ".tmp"));
     result
 }
 
@@ -282,9 +323,7 @@ fn with_bytes(p: Progress, total: u64) -> Progress {
 
 /// `photos.7z` part 2 is `photos.7z.002`.
 pub fn volume_path(dest: &Path, number: u64) -> PathBuf {
-    let mut s = dest.as_os_str().to_owned();
-    s.push(format!(".{number:03}"));
-    PathBuf::from(s)
+    with_suffix(dest, &format!(".{number:03}"))
 }
 
 /// Cuts `whole` into parts of `size` bytes, the same plain split 7-Zip makes.
@@ -437,6 +476,27 @@ pub fn add_to(
     if sources.is_empty() {
         return Err(EngineError::Failed("Nothing to add.".into()));
     }
+    // 7-Zip writes the changed archive to "<name>.tmp" first. A cancelled job
+    // would leave that copy behind.
+    let tmp = with_suffix(archive, ".tmp");
+    let had_tmp = tmp.exists();
+    let result = add_files(archive, sources, inside, level, password, cancel, on_progress);
+    if result.is_err() && !had_tmp {
+        let _ = std::fs::remove_file(tmp);
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn add_files(
+    archive: &Path,
+    sources: &[PathBuf],
+    inside: &str,
+    level: Level,
+    password: Option<&str>,
+    cancel: &CancelToken,
+    on_progress: ProgressFn,
+) -> EngineResult<()> {
     let format = format_of(archive)?;
     let args = sevenzip::CreateArgs { sfx: false, format, level, password, encrypt_names: false, volume_size: None };
     let inside = clean_path(inside);
@@ -919,9 +979,26 @@ mod tests {
             let out = dir.path().join(format!("out-{ext}"));
             extract(&first, &out, &[], "", Some("pw"), Overwrite::Overwrite, &cancel, &mut |_| {}).unwrap();
             assert_mixed_arrived(&out.join("Mixed"), &noise);
-            // Never mixes new parts with old ones.
+            // Never mixes new parts with old ones, and never deletes the old ones.
             assert!(create(&req, &cancel, &mut |_| {}).is_err());
-            assert_eq!(len(1), size);
+            assert_eq!((len(1), len(5)), (size, size));
+            // Cancelling while the parts are cut leaves nothing behind.
+            let stopped = dir.path().join(format!("stopped.{ext}"));
+            let token = CancelToken::default();
+            let stop = token.clone();
+            let req = CreateRequest { dest: &stopped, ..req };
+            let r = create(&req, &token, &mut |p| {
+                if p.percent > 70.0 {
+                    stop.cancel();
+                }
+            });
+            assert!(matches!(r, Err(EngineError::Cancelled)), "{r:?}");
+            let left: Vec<_> = std::fs::read_dir(dir.path())
+                .unwrap()
+                .filter_map(|e| e.unwrap().file_name().into_string().ok())
+                .filter(|n| n.starts_with("stopped"))
+                .collect();
+            assert!(left.is_empty(), "{left:?}");
         }
     }
 
