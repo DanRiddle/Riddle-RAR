@@ -1,5 +1,6 @@
 //! Free disk space: checked before a job starts, so a big job fails at once
 //! with a clear message instead of filling the disk halfway through.
+//! Also reads the free memory, to keep 7-Zip from using all of it.
 
 use super::model::{EngineError, EngineResult, Level};
 use std::path::{Path, PathBuf};
@@ -48,6 +49,24 @@ mod imp {
     pub fn free(_: &std::path::Path) -> Option<u64> {
         None
     }
+}
+
+/// Memory that programs can still use without slowing the PC down.
+#[cfg(windows)]
+pub fn free_memory() -> Option<u64> {
+    use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: MEMORYSTATUSEX is plain data, and `dwLength` is set as required.
+    let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+    m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    let ok = unsafe { GlobalMemoryStatusEx(&mut m) };
+    (ok != 0).then_some(m.ullAvailPhys)
+}
+
+#[cfg(not(windows))]
+pub fn free_memory() -> Option<u64> {
+    let text = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let line = text.lines().find_map(|l| l.strip_prefix("MemAvailable:"))?;
+    line.trim().trim_end_matches("kB").trim().parse::<u64>().ok().map(|kb| kb * 1024)
 }
 
 /// Sizes of what is about to be packed: already-compressed files (which go in
@@ -176,6 +195,13 @@ mod tests {
         assert!(free_space(&d.path().join("not/yet/there")).is_some_and(|f| f > 0));
         assert!(ensure(d.path(), 1).is_ok());
         assert!(ensure(d.path(), u64::MAX / 2).is_err());
+    }
+
+    #[test]
+    fn free_memory_is_read() {
+        if cfg!(any(windows, target_os = "linux")) {
+            assert!(free_memory().is_some_and(|m| m > 1024 * 1024));
+        }
     }
 
     #[test]

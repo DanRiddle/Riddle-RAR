@@ -34,6 +34,7 @@ Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 - **Incomplete archives are reported everywhere:** extract, test, convert and batch jobs tell you when
   an archive is cut off or damaged, not only when you open it.
 - **Speed in the jobs panel**, next to the time left.
+- **Leaves memory for other programs:** 7z compression uses at most about half of the free memory.
 - **Smart** is the new name of the recommended compression level (it was called Balanced).
 - **Free space check:** creating or extracting stops before it starts if the files can't fit, and the
   create dialog shows the size to pack and the free space on the target drive.

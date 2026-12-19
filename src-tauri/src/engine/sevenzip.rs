@@ -415,7 +415,12 @@ pub struct CreateArgs<'a> {
     pub volume_size: Option<u64>,
 }
 
-fn level_switches(format: CreateFormat, level: Level) -> Vec<String> {
+/// Below this 7-Zip can't keep its dictionary, so never ask for less.
+const MIN_MEMORY: u64 = 700 * 1024 * 1024;
+
+/// `free_memory` is what the PC has free now. 7z compression may use half of
+/// it; 7-Zip then runs fewer threads instead of making the PC swap.
+fn level_switches(format: CreateFormat, level: Level, free_memory: Option<u64>) -> Vec<String> {
     let mx = match level {
         Level::Store => 0,
         Level::Fast => 1,
@@ -425,6 +430,9 @@ fn level_switches(format: CreateFormat, level: Level) -> Vec<String> {
     let mut v = vec!["-mmt=on".to_string()];
     if format != CreateFormat::Tar {
         v.push(format!("-mx={mx}"));
+    }
+    if let (CreateFormat::SevenZ, true, Some(free)) = (format, level != Level::Store, free_memory) {
+        v.push(format!("-mmemuse={}m", (free / 2).max(MIN_MEMORY) / (1024 * 1024)));
     }
     v
 }
@@ -484,7 +492,7 @@ fn add_impl(
     };
     let mut c = job_command("a")?;
     c.current_dir(cwd).arg(t);
-    c.args(level_switches(args.format, args.level));
+    c.args(level_switches(args.format, args.level, super::space::free_memory()));
     if let Some(p) = password_arg(args.password) {
         if args.format == CreateFormat::Tar {
             return Err(EngineError::Unsupported("TAR archives cannot be password protected. Use 7z or ZIP.".into()));
@@ -620,6 +628,21 @@ pub fn delete(archive: &Path, items: &[String], password: Option<&str>, cancel: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_limit_follows_free_memory() {
+        let gb = 1024 * 1024 * 1024;
+        let has = |v: Vec<String>, s: &str| v.iter().any(|x| x == s);
+        assert!(has(level_switches(CreateFormat::SevenZ, Level::Balanced, Some(8 * gb)), "-mmemuse=4096m"));
+        assert!(has(level_switches(CreateFormat::SevenZ, Level::Smallest, Some(gb)), "-mmemuse=700m"));
+        for (format, level, free) in [
+            (CreateFormat::SevenZ, Level::Store, Some(gb)),
+            (CreateFormat::Zip, Level::Balanced, Some(gb)),
+            (CreateFormat::SevenZ, Level::Balanced, None),
+        ] {
+            assert!(!level_switches(format, level, free).iter().any(|x| x.starts_with("-mmemuse")));
+        }
+    }
 
     #[test]
     fn parses_progress_tokens() {

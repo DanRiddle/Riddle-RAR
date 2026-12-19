@@ -832,7 +832,7 @@ mod tests {
         let report = batch::test_many(&[good.clone(), padded.clone()], &[], &CancelToken::default(), &mut |_| {}).unwrap();
         assert!(report.items[0].warning.is_none() && report.items[1].ok && report.items[1].warning.is_some(), "{report:?}");
         let to = batch::BatchDest::Into(dir.path().join("batch-out"));
-        let report = batch::extract_many(&[padded.clone()], &to, Overwrite::Overwrite, &[], &CancelToken::default(), &mut |_| {}).unwrap();
+        let report = batch::extract_many(std::slice::from_ref(&padded), &to, Overwrite::Overwrite, &[], &CancelToken::default(), &mut |_| {}).unwrap();
         assert!(report.items[0].warning.is_some(), "{report:?}");
 
         let cut = dir.path().join("cut.zip");
@@ -1071,7 +1071,7 @@ mod tests {
                     sfx: false,
                 };
                 create(&req, &cancel, &mut |_| {}).unwrap();
-                add_to(&arc, &[src.clone()], inside, Level::Balanced, Some("pw"), &cancel, &mut |p| assert!(p.percent <= 100.0)).unwrap();
+                add_to(&arc, std::slice::from_ref(&src), inside, Level::Balanced, Some("pw"), &cancel, &mut |p| assert!(p.percent <= 100.0)).unwrap();
                 let l = list(&arc, Some("pw")).unwrap();
                 let root = if inside.is_empty() { "Mixed".to_string() } else { format!("{inside}/Mixed") };
                 assert!(is_stored(&method(&l, &format!("{root}/clip.mp4"))), "{ext} {inside}");
