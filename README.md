@@ -25,6 +25,25 @@ Made by <a href="https://riddlecoding.com">Riddle Coding</a>.</p>
 - **Themes:** Dark, Light, Riddle Gold, Midnight Blue, Follow Windows, plus your own.
 - No nag screens, no ads, no telemetry.
 
+### New in 2.3.3
+
+A safety release:
+
+- **Your other archives are never touched:** cancelling a new `photos.7z` no longer deletes an older split
+  `photos.7z.001`, `.002`… next to it.
+- **TAR.GZ, TAR.XZ and TAR.ZST:** a file that changes while it is being packed no longer breaks the archive,
+  Cancel works at once in the middle of a big file, and links are packed and extracted as copies of what
+  they point to. Anything that couldn't be included is named in a warning.
+- **Adding to a locked archive asks for its password** instead of putting the new files in unprotected.
+- **Saved passwords:** a portable copy used on a second PC keeps a list per PC instead of replacing the first one.
+- **Files from downloaded archives keep Windows' "from the internet" mark**, so SmartScreen and Office still
+  check them.
+- **Thousands of files at once:** extract, delete, add and rename work for any number of selected files.
+- **Closing the window** asks first while jobs are running.
+- **7-Zip 26.07**, with the security fixes since 26.01.
+- **Passwords with a `"`** now work on Windows exactly as typed. If an archive made with an older version doesn't
+  open, try `\` in place of each `"`: that is what older versions passed on.
+
 ### New in 2.3.2
 
 - **No silent gaps:** every new archive is checked against the files you picked. If a file is locked or a

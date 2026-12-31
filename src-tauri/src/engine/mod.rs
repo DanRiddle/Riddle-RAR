@@ -9,6 +9,7 @@ pub mod recovery;
 pub mod sevenzip;
 pub mod space;
 pub mod tarball;
+pub mod zone;
 
 use model::*;
 use std::path::{Path, PathBuf};
@@ -25,6 +26,8 @@ pub fn list(archive: &Path, password: Option<&str>) -> EngineResult<Listing> {
 
 /// Extracts `items` (or everything) into `dest`.
 ///
+/// Returns a warning when something could not be extracted.
+///
 /// When `base` is set (the folder the user is browsing inside the archive),
 /// that prefix is stripped, so extracting `docs/a.txt` while inside `docs`
 /// lands as `dest/a.txt`, like WinRAR does.
@@ -38,7 +41,7 @@ pub fn extract(
     overwrite: Overwrite,
     cancel: &CancelToken,
     on_progress: ProgressFn,
-) -> EngineResult<()> {
+) -> EngineResult<Option<String>> {
     let base = clean_path(base);
     check_extract_space(archive, dest, items, password)?;
     std::fs::create_dir_all(dest)?;
@@ -48,7 +51,7 @@ pub fn extract(
     let staging = unique_dir(dest, ".riddlerar-staging");
     std::fs::create_dir_all(&staging)?;
     let result = extract_raw(archive, &staging, items, password, Overwrite::Overwrite, cancel, on_progress)
-        .and_then(|()| {
+        .and_then(|warning| {
             let inner = tarball::safe_join(&staging, &base)
                 .ok_or_else(|| EngineError::Failed("Invalid folder inside the archive.".into()))?;
             if inner.is_dir() {
@@ -57,7 +60,7 @@ pub fn extract(
                     move_merge(&child.path(), &dest.join(child.file_name()), overwrite)?;
                 }
             }
-            Ok(())
+            Ok(warning)
         });
     let _ = std::fs::remove_dir_all(&staging);
     result
@@ -84,6 +87,13 @@ fn check_extract_space(archive: &Path, dest: &Path, items: &[String], password: 
     space::ensure(dest, needed)
 }
 
+pub fn join_warnings(a: Option<String>, b: Option<String>) -> Option<String> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(format!("{a} {b}")),
+        (a, b) => a.or(b),
+    }
+}
+
 fn extract_raw(
     archive: &Path,
     dest: &Path,
@@ -92,11 +102,11 @@ fn extract_raw(
     overwrite: Overwrite,
     cancel: &CancelToken,
     on_progress: ProgressFn,
-) -> EngineResult<()> {
+) -> EngineResult<Option<String>> {
     if tarball::detect(archive).is_some() {
         tarball::extract(archive, dest, items, overwrite, cancel, on_progress)
     } else {
-        sevenzip::extract(archive, dest, items, password, overwrite, cancel, on_progress)
+        sevenzip::extract(archive, dest, items, password, overwrite, cancel, on_progress).map(|()| None)
     }
 }
 
@@ -151,7 +161,7 @@ pub fn test(archive: &Path, password: Option<&str>, cancel: &CancelToken, on_pro
         let tmp = unique_dir(&std::env::temp_dir(), "riddlerar-test");
         let r = tarball::extract(archive, &tmp, &[], Overwrite::Overwrite, cancel, on_progress);
         let _ = std::fs::remove_dir_all(&tmp);
-        r
+        r.map(|_| ())
     } else {
         sevenzip::test(archive, password, cancel, on_progress)
     }
@@ -222,11 +232,13 @@ pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn
     let volume = req.volume_size.filter(|v| *v > 0);
     // Checked before anything is written or cleaned up, so the parts of an
     // older archive are never touched.
-    if volume.is_some() && volume_path(req.dest, 1).exists() {
-        return Err(EngineError::Failed(format!(
-            "{} already exists. Delete or rename the old parts first.",
-            volume_path(req.dest, 1).display()
-        )));
+    if volume.is_some() {
+        if let Some(old) = space::parts_of(req.dest).first() {
+            return Err(EngineError::Failed(format!(
+                "{} already exists. Delete or rename the old parts first.",
+                old.display()
+            )));
+        }
     }
     if let Some(parent) = req.dest.parent() {
         std::fs::create_dir_all(parent)?;
@@ -241,12 +253,18 @@ pub fn create(req: &CreateRequest, cancel: &CancelToken, on_progress: ProgressFn
     let _ = std::fs::remove_file(&building);
     let job = CreateRequest { dest: &building, ..*req };
     let result = match codec {
-        Some(codec) => tarball::create(job.dest, job.sources, codec, job.level, cancel, on_progress).map(|()| None),
+        Some(codec) => tarball::create(job.dest, job.sources, codec, job.level, cancel, on_progress),
         None => create_7z(&job, cancel, on_progress),
     };
     if result.is_err() {
         // Cancelled or failed: don't leave a half-written archive or parts behind.
-        space::remove_partial(&building);
+        // Without splitting, numbered parts belong to another archive.
+        let _ = std::fs::remove_file(&building);
+        if volume.is_some() {
+            for part in space::parts_of(&building) {
+                let _ = std::fs::remove_file(part);
+            }
+        }
         let _ = std::fs::remove_file(with_suffix(&building, ".tmp"));
         return result;
     }
@@ -427,29 +445,33 @@ fn two_passes(
     // Both passes name the stored files exactly, one path per line. Wildcards
     // such as "*.zip" would also match a folder called "old backup.zip" and
     // silently leave out everything inside it.
-    let list = unique_dir(&std::env::temp_dir(), "riddlerar-list").with_extension("txt");
-    std::fs::write(&list, plan.stored.join("\n"))?;
-    let result = (|| {
-        if !plan.others.is_empty() {
-            let mut progress = |p: Progress| {
-                let p = with_bytes(p, plan.other_bytes);
-                on_progress(Progress { percent: p.percent * first_share, ..p })
-            };
-            let exclude = ["-scsUTF-8".to_string(), format!("-x@{}", list.display())];
-            sevenzip::add_with(dest, cwd, names, args, &exclude, cancel, &mut progress)?;
-        }
-        cancel.check()?;
-        // The first pass already put the self-extractor in front.
-        let sfx = args.sfx && plan.others.is_empty();
-        let stored = sevenzip::CreateArgs { level: Level::Store, sfx, ..*args };
+    let list = sevenzip::ListFile::new(plan.stored.iter().map(String::as_str))?;
+    if !plan.others.is_empty() {
         let mut progress = |p: Progress| {
-            let bytes = with_bytes(p.clone(), plan.stored_bytes).bytes.map(|b| b + plan.other_bytes);
-            on_progress(Progress { percent: first_share * 100.0 + p.percent * (1.0 - first_share), current: p.current, bytes })
+            let p = with_bytes(p, plan.other_bytes);
+            on_progress(Progress { percent: p.percent * first_share, ..p })
         };
-        sevenzip::add_list(dest, cwd, &list, &stored, cancel, &mut progress)
-    })();
-    let _ = std::fs::remove_file(&list);
-    result
+        let exclude = ["-scsUTF-8".to_string(), format!("-x@{}", list.path().display())];
+        sevenzip::add_with(dest, cwd, names, args, &exclude, cancel, &mut progress)?;
+    }
+    cancel.check()?;
+    // The first pass already put the self-extractor in front.
+    let sfx = args.sfx && plan.others.is_empty();
+    let stored = sevenzip::CreateArgs { level: Level::Store, sfx, ..*args };
+    let mut progress = |p: Progress| {
+        let bytes = with_bytes(p.clone(), plan.stored_bytes).bytes.map(|b| b + plan.other_bytes);
+        on_progress(Progress { percent: first_share * 100.0 + p.percent * (1.0 - first_share), current: p.current, bytes })
+    };
+    sevenzip::add_list(dest, cwd, list.path(), &stored, cancel, &mut progress)
+}
+
+/// The first few names, for a message: `"a", "b", "c", and 5 more`.
+fn name_some<S: AsRef<str>>(files: &[S]) -> String {
+    let mut names: Vec<String> = files.iter().take(3).map(|p| format!("\"{}\"", p.as_ref())).collect();
+    if files.len() > 3 {
+        names.push(format!("and {} more", files.len() - 3));
+    }
+    names.join(", ")
 }
 
 /// Never report success for an archive that is missing files. Files that
@@ -463,18 +485,11 @@ fn check_complete(archive: &Path, cwd: &Path, plan: &content::Split, password: O
         plan.stored.iter().chain(&plan.others).filter(|p| !have.contains(&clean_path(p).to_lowercase())).collect();
     let (gone, mut unreadable): (Vec<&String>, Vec<&String>) = missing.into_iter().partition(|p| !cwd.join(p).exists());
     unreadable.extend(plan.unreadable.iter());
-    let quote = |files: &[&String]| {
-        let mut names: Vec<String> = files.iter().take(3).map(|p| format!("\"{p}\"")).collect();
-        if files.len() > 3 {
-            names.push(format!("and {} more", files.len() - 3));
-        }
-        names.join(", ")
-    };
     if !unreadable.is_empty() {
         return Err(EngineError::Failed(format!(
             "{} of the selected files could not be added, so the archive was not kept: {}. Check that these files can be opened (not in use by another program, not blocked by antivirus) and try again.",
             unreadable.len(),
-            quote(&unreadable)
+            name_some(&unreadable)
         )));
     }
     Ok((!gone.is_empty()).then(|| {
@@ -483,7 +498,7 @@ fn check_complete(archive: &Path, cwd: &Path, plan: &content::Split, password: O
             gone.len(),
             if gone.len() == 1 { "file was" } else { "files were" },
             if gone.len() == 1 { "it is" } else { "they are" },
-            quote(&gone)
+            name_some(&gone)
         )
     }))
 }
@@ -554,6 +569,9 @@ fn add_files(
     on_progress: ProgressFn,
 ) -> EngineResult<Option<String>> {
     let format = format_of(archive)?;
+    if format != CreateFormat::Tar {
+        check_password(archive, password, cancel)?;
+    }
     let args = sevenzip::CreateArgs { sfx: false, format, level, password, encrypt_names: false, volume_size: None };
     let inside = clean_path(inside);
     if inside.is_empty() {
@@ -577,6 +595,16 @@ fn add_files(
     })();
     let _ = std::fs::remove_dir_all(&staging);
     result
+}
+
+/// 7-Zip adds files to a locked archive without a password, or with a different
+/// one, and says nothing. Make sure the archive's own password is used.
+fn check_password(archive: &Path, password: Option<&str>, cancel: &CancelToken) -> EngineResult<()> {
+    let given: Vec<String> = password.filter(|p| !p.is_empty()).map(String::from).into_iter().collect();
+    match find_password(archive, &given, cancel) {
+        Err(EngineError::PasswordRequired) if !given.is_empty() => Err(EngineError::WrongPassword),
+        other => other.map(|_| ()),
+    }
 }
 
 /// Hard links only work within one drive. When the files are on another drive
@@ -724,7 +752,10 @@ pub fn convert(
         create(&req, cancel, &mut |p: Progress| on_progress(Progress { percent: 50.0 + p.percent * 0.5, current: p.current, bytes: None }))
     })();
     let _ = std::fs::remove_dir_all(&tmp);
-    result.map(|_| dest)
+    result.map(|_| {
+        zone::copy(archive, &dest);
+        dest
+    })
 }
 
 /// Turns an existing 7z archive into a self-extracting .exe by putting the
@@ -755,6 +786,7 @@ pub fn make_sfx(archive: &Path, module: &Path) -> EngineResult<PathBuf> {
     match result {
         Ok(()) => {
             std::fs::rename(&tmp, &dest)?;
+            zone::copy(archive, &dest);
             Ok(dest)
         }
         Err(e) => {
@@ -1345,5 +1377,188 @@ mod tests {
         let c = checksum(&f, &CancelToken::default(), &mut |_| {}).unwrap();
         assert_eq!(c.crc32, "352441C2");
         assert_eq!(c.sha256, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    fn request<'a>(dest: &'a Path, sources: &'a [PathBuf], format: CreateFormat) -> CreateRequest<'a> {
+        CreateRequest { dest, sources, format, level: Level::Fast, password: None, encrypt_names: false, volume_size: None, sfx: false }
+    }
+
+    fn names_in(dir: &Path) -> Vec<String> {
+        let mut v: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
+        v.sort();
+        v
+    }
+
+    /// `photos.7z.001` and up are an older split backup, not leftovers of the
+    /// cancelled `photos.7z`.
+    #[test]
+    fn a_cancelled_job_keeps_an_older_split_archive() {
+        if sevenzip::engine().is_err() {
+            eprintln!("7-Zip not found, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("photos");
+        std::fs::create_dir(&src).unwrap();
+        std::fs::write(src.join("a.txt"), "a").unwrap();
+        for n in ["001", "002", "003"] {
+            std::fs::write(dir.path().join(format!("photos.7z.{n}")), "old backup").unwrap();
+        }
+        let cancel = CancelToken::default();
+        cancel.cancel();
+        let dest = dir.path().join("photos.7z");
+        assert!(create(&request(&dest, &[src], CreateFormat::SevenZ), &cancel, &mut |_| {}).is_err());
+        assert_eq!(names_in(dir.path()), ["photos", "photos.7z.001", "photos.7z.002", "photos.7z.003"]);
+    }
+
+    /// Any old part stops a new split archive, not only the first one.
+    #[test]
+    fn a_split_archive_never_overwrites_an_old_part() {
+        if sevenzip::engine().is_err() {
+            eprintln!("7-Zip not found, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.bin");
+        std::fs::write(&src, vec![7u8; 5000]).unwrap();
+        let old = dir.path().join("s.7z.002");
+        std::fs::write(&old, "old").unwrap();
+        let dest = dir.path().join("s.7z");
+        let sources = [src];
+        let req = CreateRequest { volume_size: Some(1000), level: Level::Store, ..request(&dest, &sources, CreateFormat::SevenZ) };
+        let err = create(&req, &CancelToken::default(), &mut |_| {}).unwrap_err().to_string();
+        assert!(err.contains("s.7z.002"), "{err}");
+        assert_eq!(std::fs::read(&old).unwrap(), b"old");
+        assert_eq!(names_in(dir.path()), ["a.bin", "s.7z.002"]);
+    }
+
+    /// A new file must never sit unprotected inside a locked archive.
+    #[test]
+    fn adding_to_a_locked_archive_needs_its_password() {
+        if sevenzip::engine().is_err() {
+            eprintln!("7-Zip not found, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let (secret, later) = (dir.path().join("secret.txt"), dir.path().join("later.txt"));
+        std::fs::write(&secret, "one").unwrap();
+        std::fs::write(&later, "two").unwrap();
+        let cancel = CancelToken::default();
+        for (format, name) in [(CreateFormat::SevenZ, "a.7z"), (CreateFormat::Zip, "a.zip")] {
+            let arc = dir.path().join(name);
+            let sources = [secret.clone()];
+            create(&CreateRequest { password: Some("pw"), ..request(&arc, &sources, format) }, &cancel, &mut |_| {}).unwrap();
+            let add = |pw| add_to(&arc, std::slice::from_ref(&later), "", Level::Fast, pw, &cancel, &mut |_| {});
+            assert!(matches!(add(None), Err(EngineError::PasswordRequired)), "{name}");
+            assert!(matches!(add(Some("typo")), Err(EngineError::WrongPassword)), "{name}");
+            assert_eq!(list(&arc, None).unwrap().entries.len(), 1, "{name}");
+            add(Some("pw")).unwrap();
+            let l = list(&arc, None).unwrap();
+            assert!(l.entries.len() == 2 && l.entries.iter().all(|e| e.encrypted), "{name}: {:?}", l.entries);
+        }
+    }
+
+    /// Windows allows about 32,000 characters on a command line, so big
+    /// selections go through a list file.
+    #[test]
+    fn thousands_of_selected_files_work() {
+        if sevenzip::engine().is_err() {
+            eprintln!("7-Zip not found, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a folder with a long name for holiday photos");
+        std::fs::create_dir(&src).unwrap();
+        let count = 1200;
+        let mut sources = Vec::new();
+        for i in 0..count {
+            let p = src.join(format!("\u{639}\u{6a9}\u{633} holiday {i:05}.txt"));
+            std::fs::write(&p, "x").unwrap();
+            sources.push(p);
+        }
+        // Names that a list file would trim if they weren't quoted.
+        let odd = src.join(" leading space.txt");
+        std::fs::write(&odd, "odd").unwrap();
+        sources.push(odd);
+        let cancel = CancelToken::default();
+        for (format, name) in [(CreateFormat::SevenZ, "m.7z"), (CreateFormat::Zip, "m.zip")] {
+            let arc = dir.path().join(name);
+            // Every file on its own, then the folder that holds them.
+            create(&request(&arc, &sources, format), &cancel, &mut |_| {}).unwrap();
+            assert_eq!(list(&arc, None).unwrap().entries.len(), count + 1, "{name}");
+            add_to(&arc, std::slice::from_ref(&src), "", Level::Fast, None, &cancel, &mut |_| {}).unwrap();
+            let l = list(&arc, None).unwrap();
+            rename_entry(&arc, &l.entries, "a folder with a long name for holiday photos", "photos", None, &cancel, &mut |_| {}).unwrap();
+            let l = list(&arc, None).unwrap();
+            let picked: Vec<String> = l.entries.iter().filter(|e| e.path.starts_with("photos/")).map(|e| e.path.clone()).collect();
+            assert_eq!(picked.len(), count + 1, "{name}");
+            let out = dir.path().join(format!("out-{name}"));
+            extract(&arc, &out, &picked, "photos", None, Overwrite::Overwrite, &cancel, &mut |_| {}).unwrap();
+            assert_eq!(names_in(&out).len(), count + 1, "{name}");
+            assert_eq!(std::fs::read(out.join(" leading space.txt")).unwrap(), b"odd");
+            delete(&arc, &picked, None, &cancel, &mut |_| {}).unwrap();
+            assert!(!list(&arc, None).unwrap().entries.iter().any(|e| !e.is_dir && e.path.starts_with("photos/")), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_zip_password_outside_ascii_is_refused_clearly() {
+        if sevenzip::engine().is_err() {
+            eprintln!("7-Zip not found, skipping");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.txt");
+        std::fs::write(&src, "a").unwrap();
+        let (arc, sources) = (dir.path().join("a.zip"), [src]);
+        let req = CreateRequest { password: Some("\u{631}\u{645}\u{632}"), ..request(&arc, &sources, CreateFormat::Zip) };
+        let err = create(&req, &CancelToken::default(), &mut |_| {}).unwrap_err().to_string();
+        assert!(err.contains("ZIP passwords"), "{err}");
+    }
+
+    /// 7-Zip on Windows drops quote marks from its command line, which turned
+    /// `a"b` into another password that no other program could guess.
+    #[test]
+    fn passwords_with_quotes_are_exact() {
+        let Ok(engine) = sevenzip::engine() else {
+            eprintln!("7-Zip not found, skipping");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("a.txt");
+        std::fs::write(&src, "a").unwrap();
+        let sources = [src];
+        let cancel = CancelToken::default();
+        // ZIP passwords are limited to ASCII.
+        for (format, name, pw) in [
+            (CreateFormat::SevenZ, "q.7z", "my \"\u{631}\u{645}\u{632}\" pw\\"),
+            (CreateFormat::Zip, "q.zip", "my \"secret\" pw\\"),
+        ] {
+            let arc = dir.path().join(name);
+            create(&CreateRequest { password: Some(pw), encrypt_names: true, ..request(&arc, &sources, format) }, &cancel, &mut |_| {}).unwrap();
+            assert!(list(&arc, Some(pw)).is_ok(), "{name}");
+            test(&arc, Some(pw), &cancel, &mut |_| {}).unwrap();
+            // Changing the archive takes the same password.
+            let more = dir.path().join("b.txt");
+            std::fs::write(&more, "b").unwrap();
+            add_to(&arc, &[more], "", Level::Fast, Some(pw), &cancel, &mut |_| {}).unwrap();
+            let l = list(&arc, Some(pw)).unwrap();
+            rename_entry(&arc, &l.entries, "a.txt", "c.txt", Some(pw), &cancel, &mut |_| {}).unwrap();
+            delete(&arc, &["b.txt".into()], Some(pw), &cancel, &mut |_| {}).unwrap();
+            let l = list(&arc, Some(pw)).unwrap();
+            assert!(l.entries.len() == 1 && l.entries[0].path == "c.txt" && l.entries[0].encrypted, "{name}: {:?}", l.entries);
+            if format == CreateFormat::SevenZ {
+                assert!(list(&arc, None).is_err(), "names must stay hidden");
+            }
+            assert!(matches!(test(&arc, Some("my \"other\""), &cancel, &mut |_| {}), Err(EngineError::WrongPassword)), "{name}");
+            // What Windows used to make of it is a different password.
+            let mangled = pw.replace('"', "\\");
+            assert!(test(&arc, Some(&mangled), &cancel, &mut |_| {}).is_err(), "{name}");
+            // Checked against 7-Zip on its own, where the command line is exact.
+            if cfg!(unix) {
+                let ok = std::process::Command::new(engine).arg("t").arg(format!("-p{pw}")).arg(&arc).output().unwrap().status.success();
+                assert!(ok, "{name}");
+            }
+        }
     }
 }

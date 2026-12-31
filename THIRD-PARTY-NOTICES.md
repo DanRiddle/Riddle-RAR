@@ -8,7 +8,7 @@ also ships the following unmodified third-party software.
 - Files: `bin/7z.exe`, `bin/7z.dll`, `bin/7z.sfx` (the self-extractor module), `bin/License.txt`
 - Author: Igor Pavlov, https://www.7-zip.org
 - Source and releases: https://github.com/ip7z/7zip
-- Version: 26.01
+- Version: 26.07
 - License: GNU LGPL 2.1 or later, plus the BSD 3-clause and BSD 2-clause
   licenses for some parts, and the **unRAR license restriction**: the RAR
   decompression code may not be used to develop a RAR (WinRAR) compatible

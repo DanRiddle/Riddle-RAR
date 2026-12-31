@@ -162,27 +162,24 @@ pub fn same_drive(a: &Path, b: &Path) -> bool {
     }
 }
 
-/// Removes what a failed or cancelled create left behind: the archive and,
-/// for split archives, its numbered parts (`name.7z.001`, `name.7z.002`, …).
-pub fn remove_partial(dest: &Path) {
-    let _ = std::fs::remove_file(dest);
+/// The numbered parts of a split archive that exist (`name.7z.001`,
+/// `name.7z.002`, …), in order.
+pub fn parts_of(dest: &Path) -> Vec<PathBuf> {
     let (Some(dir), Some(name)) = (dest.parent(), dest.file_name().and_then(|n| n.to_str())) else {
-        return;
+        return Vec::new();
     };
     let Ok(entries) = std::fs::read_dir(if dir.as_os_str().is_empty() { Path::new(".") } else { dir }) else {
-        return;
+        return Vec::new();
     };
-    for e in entries.filter_map(Result::ok) {
-        let file = e.file_name();
-        let Some(f) = file.to_str() else { continue };
-        if f.len() > name.len() + 1
-            && f.starts_with(name)
-            && f.as_bytes()[name.len()] == b'.'
-            && f[name.len() + 1..].bytes().all(|c| c.is_ascii_digit())
-        {
-            let _ = std::fs::remove_file(e.path());
-        }
-    }
+    let is_part = |f: &str| {
+        f.strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()))
+    };
+    let mut parts: Vec<PathBuf> =
+        entries.filter_map(Result::ok).filter(|e| e.file_name().to_str().is_some_and(is_part)).map(|e| e.path()).collect();
+    parts.sort();
+    parts
 }
 
 #[cfg(test)]
@@ -205,16 +202,12 @@ mod tests {
     }
 
     #[test]
-    fn partial_volumes_are_removed() {
+    fn finds_only_the_parts_of_this_archive() {
         let d = tempfile::tempdir().unwrap();
-        let dest = d.path().join("a.7z");
-        for f in ["a.7z", "a.7z.001", "a.7z.002", "a.7z.bak", "a.7z.rrec", "b.7z.001"] {
+        for f in ["a.7z", "a.7z.002", "a.7z.001", "a.7z.bak", "a.7z.rrec", "a.7z.", "b.7z.001"] {
             std::fs::write(d.path().join(f), b"x").unwrap();
         }
-        remove_partial(&dest);
-        let mut left: Vec<_> = std::fs::read_dir(d.path()).unwrap().map(|e| e.unwrap().file_name().into_string().unwrap()).collect();
-        left.sort();
-        assert_eq!(left, ["a.7z.bak", "a.7z.rrec", "b.7z.001"]);
+        assert_eq!(parts_of(&d.path().join("a.7z")), [d.path().join("a.7z.001"), d.path().join("a.7z.002")]);
     }
 
     #[test]
