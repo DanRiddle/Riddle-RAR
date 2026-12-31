@@ -39,8 +39,12 @@ export class JobPanel {
     void listen<JobEvent>("job", (e) => this.update(e.payload));
   }
 
+  running(): JobEvent[] {
+    return [...this.jobs.values()].map((j) => j.ev).filter((ev) => ev.state === "running");
+  }
+
   runningCount(): number {
-    return [...this.jobs.values()].filter((j) => j.ev.state === "running").length;
+    return this.running().length;
   }
 
   private update(ev: JobEvent): void {

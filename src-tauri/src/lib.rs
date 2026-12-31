@@ -325,7 +325,7 @@ fn start_extract(app: AppHandle, req: ExtractRequest) -> u64 {
         // for the speed display. If it fails, extracting reports the reason.
         let (warning, total) = look_inside(&req.archive, &req.password, &req.items);
         let mut progress = |p: Progress| progress(Progress { bytes: share_of(p.percent, total), ..p });
-        engine::extract(
+        let lost = engine::extract(
             Path::new(&req.archive),
             Path::new(&req.dest),
             &req.items,
@@ -335,7 +335,7 @@ fn start_extract(app: AppHandle, req: ExtractRequest) -> u64 {
             cancel,
             &mut progress,
         )?;
-        Ok(JobDone { warning, ..Default::default() })
+        Ok(JobDone { warning: engine::join_warnings(warning, lost), ..Default::default() })
     })
 }
 
@@ -585,7 +585,7 @@ async fn preview_file(archive: String, entry: String, size: u64, password: Optio
         let _ = std::fs::remove_dir_all(&dest);
         let parent = entry.rfind('/').map(|i| entry[..i].to_string()).unwrap_or_default();
         let extracted = engine::extract(Path::new(&archive), &dest, std::slice::from_ref(&entry), &parent, pw(&password), Overwrite::Overwrite, &cancel, &mut |_| {});
-        let data = extracted.and_then(|()| Ok(std::fs::read(dest.join(file_name(&entry)))?));
+        let data = extracted.and_then(|_| Ok(std::fs::read(dest.join(file_name(&entry)))?));
         let _ = std::fs::remove_dir_all(&dest);
         let data = data?;
         if let Some(mime) = image_mime(&entry) {

@@ -3,6 +3,8 @@
 //! The list is kept in `passwords.dat` in the config folder. On Windows the
 //! file is encrypted with DPAPI, so only the same Windows user on the same PC
 //! can read it. On other systems it is a JSON file only the owner can read.
+//! A list from another account (a portable folder on a second PC) is left as
+//! it is, and this account's list goes in a file next to it.
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -18,19 +20,43 @@ pub struct SavedPassword {
 
 const MAX_SAVED: usize = 200;
 
-fn file(dir: &Path) -> PathBuf {
-    dir.join("passwords.dat")
+/// `passwords.dat`, `passwords-2.dat`, … A portable folder holds one list per
+/// Windows account that used it, because each account can only read its own.
+fn numbered_file(dir: &Path, n: u32) -> PathBuf {
+    dir.join(if n == 1 { "passwords.dat".to_string() } else { format!("passwords-{n}.dat") })
+}
+
+const MAX_LISTS: u32 = 50;
+
+/// This account's list and its file. When there is none yet, an empty list and
+/// a file name that is free, so a list that can't be read is never overwritten.
+fn own_list(dir: &Path) -> std::io::Result<(PathBuf, Vec<SavedPassword>)> {
+    let mut free = None;
+    for n in 1..=MAX_LISTS {
+        let path = numbered_file(dir, n);
+        match std::fs::read(&path) {
+            Ok(raw) => {
+                if let Some(list) = unprotect(&raw).and_then(|plain| serde_json::from_slice(&plain).ok()) {
+                    return Ok((path, list));
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                free.get_or_insert(path);
+            }
+            // In use or blocked: it may well be this account's list.
+            Err(e) => return Err(e),
+        }
+    }
+    free.map(|path| (path, Vec::new())).ok_or_else(|| std::io::Error::other("There are too many password lists in the settings folder."))
 }
 
 pub fn load(dir: &Path) -> Vec<SavedPassword> {
-    let Ok(raw) = std::fs::read(file(dir)) else { return Vec::new() };
-    let Some(plain) = unprotect(&raw) else { return Vec::new() };
-    serde_json::from_slice(&plain).unwrap_or_default()
+    own_list(dir).map(|(_, list)| list).unwrap_or_default()
 }
 
 pub fn save(dir: &Path, list: &[SavedPassword]) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let path = file(dir);
+    let (path, _) = own_list(dir)?;
     if list.is_empty() {
         let _ = std::fs::remove_file(&path);
         return Ok(());
@@ -59,7 +85,7 @@ pub fn normalize(list: Vec<SavedPassword>) -> Vec<SavedPassword> {
 
 /// Adds a password at the top of the list (or moves it there).
 pub fn remember(dir: &Path, password: &str, label: &str) -> std::io::Result<Vec<SavedPassword>> {
-    let mut list = load(dir);
+    let (_, mut list) = own_list(dir)?;
     let old_label = list.iter().find(|p| p.password == password).map(|p| p.label.clone());
     list.retain(|p| p.password != password);
     let label = if label.trim().is_empty() { old_label.unwrap_or_default() } else { label.to_string() };
@@ -166,12 +192,38 @@ mod tests {
         let l = remember(d.path(), "two", "").unwrap();
         assert_eq!(l, vec![sp("b", "two"), sp("a", "one")]);
         save(d.path(), &[]).unwrap();
-        assert!(!file(d.path()).exists());
+        assert!(!numbered_file(d.path(), 1).exists());
     }
 
     #[test]
     fn normalize_drops_empty_and_duplicates() {
         let l = normalize(vec![sp(" x ", "p"), sp("y", ""), sp("z", "p"), sp("", "q")]);
         assert_eq!(l, vec![sp("x", "p"), sp("", "q")]);
+    }
+
+    /// A portable folder moves between PCs, and each Windows account can only
+    /// read its own list. (Unreadable data stands in for the other PC's list.)
+    #[test]
+    fn a_list_from_another_pc_is_never_overwritten() {
+        let d = tempfile::tempdir().unwrap();
+        let other: &[u8] = b"\x01\x00encrypted on another PC";
+        std::fs::write(numbered_file(d.path(), 1), other).unwrap();
+        assert!(load(d.path()).is_empty());
+        remember(d.path(), "mine", "").unwrap();
+        remember(d.path(), "second", "").unwrap();
+        assert_eq!(load(d.path()), vec![sp("", "second"), sp("", "mine")]);
+        // Deleting all of mine leaves the other list alone.
+        save(d.path(), &[]).unwrap();
+        assert!(load(d.path()).is_empty());
+        assert_eq!(std::fs::read(numbered_file(d.path(), 1)).unwrap(), other);
+    }
+
+    #[test]
+    fn my_list_is_found_after_the_other_pc_deletes_its_own() {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::write(numbered_file(d.path(), 1), b"\x01other").unwrap();
+        remember(d.path(), "mine", "").unwrap();
+        std::fs::remove_file(numbered_file(d.path(), 1)).unwrap();
+        assert_eq!(load(d.path()), vec![sp("", "mine")]);
     }
 }

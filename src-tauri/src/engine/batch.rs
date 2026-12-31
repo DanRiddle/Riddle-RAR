@@ -139,8 +139,8 @@ pub fn extract_many(
                 BatchDest::Into(root) => root.join(super::archive_stem(archive)),
             };
             let mut progress = scaled(i, total, &name, &mut *on_progress);
-            super::extract(archive, &target, &[], "", password.as_deref(), overwrite, cancel, &mut progress)?;
-            Ok((target, password.is_some(), listing.warning()))
+            let lost = super::extract(archive, &target, &[], "", password.as_deref(), overwrite, cancel, &mut progress)?;
+            Ok((target, password.is_some(), super::join_warnings(listing.warning(), lost)))
         };
         items.push(match run() {
             Ok((target, used, warning)) => BatchItem {

@@ -1067,6 +1067,32 @@ async function extractNextTo(archive: string, smart: boolean): Promise<void> {
   if (settings.openFolderAfterExtract) openWhenDone.add(id);
 }
 
+// ------------------------------------------------------------ closing the window
+
+/** How long to wait for stopped jobs to remove their unfinished files. */
+const STOP_JOBS_MS = 5000;
+let askingToClose = false;
+
+async function closeRequested(event: { preventDefault(): void }): Promise<void> {
+  if (jobPanel.runningCount() === 0) return;
+  event.preventDefault();
+  if (askingToClose) return;
+  askingToClose = true;
+  try {
+    const running = jobPanel.running();
+    const what = running.length === 1 ? `"${running[0].title}" is` : `${plural(running.length, "job")} are`;
+    if (!(await confirm("Stop and close?", `${what} still running. Closing Riddle RAR stops the work.`, "Stop and close", true))) return;
+    for (const job of jobPanel.running()) void api.cancelJob(job.id);
+    const until = performance.now() + STOP_JOBS_MS;
+    while (jobPanel.runningCount() > 0 && performance.now() < until) await new Promise((r) => window.setTimeout(r, 50));
+    await getCurrentWindow().destroy();
+  } finally {
+    askingToClose = false;
+  }
+}
+
+void getCurrentWindow().onCloseRequested(closeRequested);
+
 // ------------------------------------------------------------ updates
 
 const updateHooks: UpdateHooks = {

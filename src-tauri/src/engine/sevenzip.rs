@@ -3,9 +3,10 @@
 //! formats and writes 7z, ZIP and TAR.
 
 use super::model::*;
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::OnceLock;
 
 static ENGINE_PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
@@ -78,8 +79,83 @@ fn base_command() -> EngineResult<Command> {
     Ok(c)
 }
 
-fn password_arg(password: Option<&str>) -> Option<String> {
-    password.filter(|p| !p.is_empty()).map(|p| format!("-p{p}"))
+/// Hands the password to 7-Zip. Returns text to type into 7-Zip's password
+/// prompt when it can't go on the command line: 7-Zip on Windows drops every
+/// quote mark there, which would silently turn it into another password.
+/// Needs `-sccUTF-8`, which also sets how 7-Zip reads the prompt.
+fn add_password(c: &mut Command, password: Option<&str>) -> Option<String> {
+    let p = password.filter(|p| !p.is_empty())?;
+    if p.contains('"') {
+        c.stdin(Stdio::piped());
+        // Twice, for commands that first open an archive and then write one.
+        Some(format!("{p}\n{p}\n"))
+    } else {
+        c.arg(format!("-p{p}"));
+        None
+    }
+}
+
+/// Windows refuses to start a program with a command line over 32,767
+/// characters. File names past this many go through a list file instead.
+const MAX_NAMES_LEN: usize = 8_000;
+const MAX_COMMAND_LEN: usize = 32_000;
+
+fn spawn(c: &mut Command, typed: Option<String>) -> EngineResult<Child> {
+    debug_assert!(
+        c.get_args().map(|a| a.to_string_lossy().encode_utf16().count() + 3).sum::<usize>() < MAX_COMMAND_LEN,
+        "this command line is too long for Windows"
+    );
+    let mut child = c.spawn()?;
+    if let (Some(text), Some(mut stdin)) = (typed, child.stdin.take()) {
+        // Fails only when 7-Zip has already stopped; its exit code says why.
+        let _ = stdin.write_all(text.as_bytes());
+    }
+    Ok(child)
+}
+
+/// A temporary text file of names for 7-Zip (`@list`), deleted when dropped.
+pub struct ListFile(PathBuf);
+
+impl ListFile {
+    /// Names are quoted, or 7-Zip would trim spaces at their start and end.
+    pub fn new<'a>(names: impl IntoIterator<Item = &'a str>) -> EngineResult<ListFile> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let list = ListFile(super::unique_dir(&std::env::temp_dir(), &format!("riddlerar-list{n}")).with_extension("txt"));
+        let mut text = String::new();
+        for name in names {
+            text.push('"');
+            text.push_str(name);
+            text.push_str("\"\n");
+        }
+        std::fs::write(&list.0, text)?;
+        Ok(list)
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ListFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// Adds the archive and the names after it, through a list file when there are
+/// many. Keep the returned file until 7-Zip has finished.
+fn add_names(c: &mut Command, archive: &Path, names: &[&str]) -> EngineResult<Option<ListFile>> {
+    let len: usize = names.iter().map(|n| n.encode_utf16().count() + 3).sum();
+    // "@list" only works without "--", so the archive must not look like a
+    // switch or a list itself. Every path from the UI is absolute.
+    if len <= MAX_NAMES_LEN || !archive.is_absolute() {
+        c.arg("--").arg(archive).args(names);
+        return Ok(None);
+    }
+    let list = ListFile::new(names.iter().copied())?;
+    c.arg(archive).arg(format!("@{}", list.path().display()));
+    Ok(Some(list))
 }
 
 /// Version line of the engine, such as `7-Zip 26.01`.
@@ -131,11 +207,9 @@ fn classify_failure(code: Option<i32>, output: &str) -> EngineError {
 pub fn list(archive: &Path, password: Option<&str>) -> EngineResult<Listing> {
     let mut c = base_command()?;
     c.args(["l", "-slt", "-sccUTF-8"]);
-    if let Some(p) = password_arg(password) {
-        c.arg(p);
-    }
-    c.arg("--").arg(archive);
-    let out = c.output()?;
+    let typed = add_password(&mut c, password);
+    c.arg("--").arg(archive).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let out = spawn(&mut c, typed)?.wait_with_output()?;
     let stdout = String::from_utf8_lossy(&out.stdout).to_string();
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let failed = !out.status.success() && out.status.code() != Some(1);
@@ -294,10 +368,11 @@ fn job_command(verb: &str) -> EngineResult<Command> {
     Ok(c)
 }
 
-/// Runs a [`job_command`], reporting percentages until it exits.
-fn run_with_progress(mut c: Command, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
+/// Runs a [`job_command`], reporting percentages until it exits. `typed` is
+/// what [`add_password`] returned.
+fn run_with_progress(mut c: Command, typed: Option<String>, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
     c.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = c.spawn()?;
+    let mut child = spawn(&mut c, typed)?;
     let mut stdout = child.stdout.take().expect("stdout piped");
     let mut stderr = child.stderr.take().expect("stderr piped");
     cancel.attach(child);
@@ -379,14 +454,13 @@ pub fn extract(
 ) -> EngineResult<()> {
     let mut c = job_command("x")?;
     c.arg(format!("-o{}", dest.display())).arg(overwrite_switch(overwrite));
-    if let Some(p) = password_arg(password) {
-        c.arg(p);
-    }
-    c.arg("--").arg(archive);
-    for i in items {
-        c.arg(i);
-    }
-    run_with_progress(c, cancel, on_progress)
+    // Files from a downloaded archive keep Windows' "downloaded from the
+    // internet" mark, so SmartScreen and Office still protect the user.
+    c.arg("-snz");
+    let typed = add_password(&mut c, password);
+    let items: Vec<&str> = items.iter().map(String::as_str).collect();
+    let _list = add_names(&mut c, archive, &items)?;
+    run_with_progress(c, typed, cancel, on_progress)
 }
 
 pub fn test(archive: &Path, password: Option<&str>, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
@@ -396,14 +470,10 @@ pub fn test(archive: &Path, password: Option<&str>, cancel: &CancelToken, on_pro
 /// Tests `items` (everything when empty).
 pub fn test_items(archive: &Path, items: &[String], password: Option<&str>, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
     let mut c = job_command("t")?;
-    if let Some(p) = password_arg(password) {
-        c.arg(p);
-    }
-    c.arg("--").arg(archive);
-    for i in items {
-        c.arg(i);
-    }
-    run_with_progress(c, cancel, on_progress)
+    let typed = add_password(&mut c, password);
+    let items: Vec<&str> = items.iter().map(String::as_str).collect();
+    let _list = add_names(&mut c, archive, &items)?;
+    run_with_progress(c, typed, cancel, on_progress)
 }
 
 pub struct CreateArgs<'a> {
@@ -506,11 +576,19 @@ fn add_impl(
     let mut c = job_command("a")?;
     c.current_dir(cwd).arg(t);
     c.args(level_switches(args.format, args.level, super::space::free_memory()));
-    if let Some(p) = password_arg(args.password) {
+    let mut typed = None;
+    if let Some(p) = args.password.filter(|p| !p.is_empty()) {
         if args.format == CreateFormat::Tar {
             return Err(EngineError::Unsupported("TAR archives cannot be password protected. Use 7z or ZIP.".into()));
         }
-        c.arg(p);
+        if args.format == CreateFormat::Zip && !p.is_ascii() {
+            return Err(EngineError::Unsupported("ZIP passwords can only use English letters, digits and symbols. Pick another password, or use 7z.".into()));
+        }
+        typed = add_password(&mut c, Some(p));
+        if typed.is_some() {
+            // Tells 7-Zip to encrypt, and to ask for the password.
+            c.arg("-p");
+        }
         if args.format == CreateFormat::SevenZ && args.encrypt_names {
             c.arg("-mhe=on");
         }
@@ -530,15 +608,14 @@ fn add_impl(
     // Case-insensitive name matching, as Windows itself does.
     c.arg("-ssc-");
     c.args(extra);
+    let mut _names = None;
     if let Some(list) = list {
         c.arg(dest).arg(format!("@{}", list.display()));
     } else {
-        c.arg("--").arg(dest);
+        let sources: Vec<&str> = sources.iter().map(String::as_str).collect();
+        _names = add_names(&mut c, dest, &sources)?;
     }
-    for s in sources {
-        c.arg(s);
-    }
-    run_with_progress(c, cancel, on_progress)
+    run_with_progress(c, typed, cancel, on_progress)
 }
 
 /// The 7-Zip GUI self-extractor module that sits next to 7z.exe.
@@ -558,14 +635,10 @@ pub fn sfx_module() -> EngineResult<PathBuf> {
 /// folder rename must list every entry below it too.
 pub fn rename(archive: &Path, pairs: &[(String, String)], password: Option<&str>, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
     let mut c = job_command("rn")?;
-    if let Some(p) = password_arg(password) {
-        c.arg(p);
-    }
-    c.arg("--").arg(archive);
-    for (from, to) in pairs {
-        c.arg(from).arg(to);
-    }
-    run_with_progress(c, cancel, on_progress)
+    let typed = add_password(&mut c, password);
+    let names: Vec<&str> = pairs.iter().flat_map(|(from, to)| [from.as_str(), to.as_str()]).collect();
+    let _list = add_names(&mut c, archive, &names)?;
+    run_with_progress(c, typed, cancel, on_progress)
 }
 
 #[derive(Debug, Clone, serde::Serialize, PartialEq)]
@@ -628,14 +701,10 @@ pub fn parse_benchmark(text: &str) -> Benchmark {
 
 pub fn delete(archive: &Path, items: &[String], password: Option<&str>, cancel: &CancelToken, on_progress: ProgressFn) -> EngineResult<()> {
     let mut c = job_command("d")?;
-    if let Some(p) = password_arg(password) {
-        c.arg(p);
-    }
-    c.arg("--").arg(archive);
-    for i in items {
-        c.arg(i);
-    }
-    run_with_progress(c, cancel, on_progress)
+    let typed = add_password(&mut c, password);
+    let items: Vec<&str> = items.iter().map(String::as_str).collect();
+    let _list = add_names(&mut c, archive, &items)?;
+    run_with_progress(c, typed, cancel, on_progress)
 }
 
 #[cfg(test)]

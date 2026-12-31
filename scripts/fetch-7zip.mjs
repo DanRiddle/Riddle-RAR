@@ -13,13 +13,13 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const VERSION = "26.01";
+const VERSION = "26.07";
 const TAG = VERSION.replace(".", "");
 const BASE = `https://github.com/ip7z/7zip/releases/download/${VERSION}`;
 const FILES = {
-  installer: { name: `7z${TAG}-x64.exe`, sha256: "d64a0468f5b5b0b0fc5b2188450bcd655b70809d97b1c4535f2884635094377d" },
-  reducer: { name: "7zr.exe", sha256: "abcf64ae1cbafddb5395e4cdd3bdc7e3e0561d54a0c6380e3dd43bdbffe519a2" },
-  linux: { name: `7z${TAG}-linux-x64.tar.xz`, sha256: "8ea0fc8a135e7b848e80a4116fe22dff56c8c4518dde1f43cce67f4e340b437a" },
+  installer: { name: `7z${TAG}-x64.exe`, sha256: "8e060d5a418d7f546bfe731676c8eccf7955f529f17b15a33bf4059200c37e49" },
+  reducer: { name: "7zr.exe", sha256: "62eaefc9b69b9e9946438f552ba465521988c10611ed5e703e6bbb15747f2beb" },
+  linux: { name: `7z${TAG}-linux-x64.tar.xz`, sha256: "727abe35ce156da6eb45c369467e2d10ca22939b647fe5c011745d9556a55615" },
 };
 
 const root = join(dirname(fileURLToPath(import.meta.url)), "..");
